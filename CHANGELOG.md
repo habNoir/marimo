@@ -1077,3 +1077,152 @@ This release hardens `!playcall` audio quality, multi-participant Voice Chat sta
 › Author  : habNoir
 
 > habNoir
+
+
+---
+
+## ✧ Marimo ── v2.0.7 ✧
+› Pure-Node YouTube SABR + BotGuard WebPO Audio Engine, Stock Baileys Auth Alignment (`desktop` + `smb_android`), and Pre-Open Pairing Hardening (`408`/`516` Loop Guard)
+
+This release resolves datacenter YouTube `LOGIN_REQUIRED` / 1 MB `403` stalls with a pure-Node SABR + WebPO downloader, restores stock `@rexxhayanasi/elaina-baileys` authentication while keeping the minimal `smb_android` hook for Business `!rvo`, routes Regular WhatsApp accounts cleanly to `WhatsApp Desktop` (`desktop`), and eliminates pre-open pairing loops that previously triggered `429 rate-overlimit`.
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. Pure-Node YouTube SABR + BotGuard WebPO Audio Engine (`utils/youtubeAudio.js`, `utils/voipPlayer.js`, `package.json`)
+    › SABR Streaming & WebPO Token Minting (`downloadYouTubeAudioViaSabr`):
+      - Added `utils/youtubeAudio.js` backed by `youtubei.js@^18.3.0`, `googlevideo@^5.2.0`, `bgutils-js@^4.0.3`, and `jsdom@^31.2.0` to download full-length YouTube audio streams in pure Node.js without relying on third-party converter APIs.
+      - Configures `jsdom` DOM environment with `Object.defineProperty(globalThis, 'navigator', ...)` compatibility for Node 24's read-only `navigator` getter, synchronizes `parsedCfg.VISITOR_DATA` into `Innertube.create({ visitor_data })`, and pre-mints `videoId`-bound BotGuard WebPO tokens for both `serviceIntegrityDimensions.poToken` and `SabrStream.poToken`, eliminating `StreamProtectionStatus = 2` (1 MB HTTP `403` cutoffs) and datacenter `LOGIN_REQUIRED` rejections.
+    › 4-Tier YouTube Resolution Pipeline (`resolveAndDownloadYouTubeAudio` in `utils/voipPlayer.js`):
+      - Tier 1: Pure-Node SABR (`downloadYouTubeAudioViaSabr`) for primary, zero-external-API full audio retrieval.
+      - Tier 2: Optional self-hosted/custom `COBALT_API_URL` instance support.
+      - Tier 3: Local `yt-dlp` fallback invoked with `--js-runtimes node --extractor-args youtube:player_client=android,ios,mweb`.
+      - Tier 4: Capped `loader.to` (`12 × 1.5s`, `progress_url`) and clean InnerTube (`IOS`/`ANDROID`) direct fallback.
+
+[+] 2. Stock Baileys Auth Alignment, `desktop` Profile & `smb_android` Retention (`utils/companionPlatform.js`, `utils/pairingGuard.js`, `index.js`, `plugins/tools/rvo.js`)
+    › Authentic Baileys Handshake & Business `!rvo` Preservation:
+      - Restored `@rexxhayanasi/elaina-baileys` native connection validation and WebSocket transport for `web` and `desktop` profiles while preserving the lightweight in-memory ESM `load` hook (`installCompanionPlatformHook`) strictly for `smb_android` (`UserAgent.Platform.SMB_ANDROID` + `webInfo` + `ANDROID_PHONE`) on WhatsApp Business accounts.
+      - Added the `desktop` companion profile (`['Mac OS', 'Desktop', '14.4.1']`, `DeviceProps.PlatformType.DESKTOP`, `syncFullHistory: false`) and routed `WhatsApp Regular` detections (plus legacy `'android'` config/session values via `normalizeDeviceProfile`) cleanly to `desktop` in `detectAccountProfile()`, avoiding WhatsApp server `516` rejections on `UserAgent.Platform.ANDROID (0)` where hardware TEE `key_attestation` + Play Integrity (`gpia`) are enforced.
+      - Added optional `MARIMO_DEVICE_PROFILE` environment override in `getConfiguredDeviceProfile()`, updated `!rvo` unavailable hints in `plugins/tools/rvo.js` to recommend WhatsApp Business `smb_android`, and scoped `bindPairingCodeGuard` to `smb_android` / upstream stanza fixes so `desktop` and `web` invoke stock `sock.requestPairingCode()` directly (`patched: false`).
+
+[+] 3. Pre-Open Pairing Hardening & Anti-Loop Guard (`utils/pairingGuard.js`, `index.js`)
+    › Half-Paired Credential & Rate-Limit Protection:
+      - Tightened `isIncompletePairingCreds()` (`Boolean(creds?.me?.id && !creds.account)`) and `isAuthCredsComplete()` (`Boolean(creds?.me?.id && creds?.account && creds.registered === true)`) and scrubbed half-paired credentials before reconnect in `scheduleReconnectAfterClose()`.
+      - Stopped automatic reconnect/re-request loops on unconfirmed pairing code timeouts (`408` / `QR refs attempts ended`) and pre-open `516` rejections in `index.js`, clearing temporary credentials and exiting cleanly so expired attempts never trigger `429 rate-overlimit`.
+
+[+] 4. Fast Parallel Voice Chat Entry & Continuous Multi-Join Playback (`utils/voipPlayer.js`, `plugins/tools/playcall.js`)
+    › Concurrent Room Join + Audio Preparation (`playYouTubeInGroupCall`, `resolveAndDownloadYouTubeAudio`):
+      - Runs `ensureCallManager()`, `groupMetadata()`, and `tryJoinExistingGroupVoiceChat()` / `placeGroupCall()` in parallel with `resolveAndDownloadYouTubeAudio()`, eliminates blocking `2.5s` pre-offer warmups and pre-download temp prunes, and skips waiting for `oEmbed` when SABR already resolves title and author metadata.
+    › Continuous Always-Play Sink & Lock-Free Group Rekey Resilience (`subscribeContinuousAudioSink`, `assertSessionsResilient`):
+      - Subscribes calls using `createAudioPlayer({ behaviors: { noSubscriber: 'play' } })` and a continuous PCM sink (`ready: () => call.status !== CallStatus.Ended`) so audio starts immediately and keeps streaming without pausing or reverting to "Menghubungkan" regardless of how many participants join or leave.
+      - Removed redundant Signal warmup storms on every `participantJoin`/`rosterUpdate` (throttling `groupRekeyFailed` warmups to once per `5s`), added in-flight `assertSessions` coalescing + PN-to-LID session migration & device refresh retries on `encryptMessage`, raised `RELAY_SHED_ALL_BYTES` to `64_000`, and handled early call termination (`call_ended`) cleanly in `plugins/tools/playcall.js`.
+
+✧ File Modification Matrix (v2.0.6 vs v2.0.7) ✧
+
+› package.json, config.json, utils/logger.js & README.md ➔ Bumped release version from `2.0.6` to `2.0.7`, added `youtubei.js`, `googlevideo`, `bgutils-js`, and `jsdom` dependencies, and pinned `@rexxhayanasi/elaina-baileys` to `github:rexxzyid/elaina-baileys#9b5f118` until the new `@rexxhayanasidev/wangcap-id-bridge` scope is published to npm.
+› ./utils/youtubeAudio.js             ➔ NEW: Pure-Node YouTube SABR (`googlevideo`) + BotGuard WebPO (`bgutils-js`/`jsdom`) audio downloader with Node 24 `navigator` compatibility and `VISITOR_DATA` sync.
+› ./utils/voipPlayer.js               ➔ Integrated `downloadYouTubeAudioViaSabr` as Tier 1 in `resolveAndDownloadYouTubeAudio()` ahead of `COBALT_API_URL`, `yt-dlp` (`node` JS runtime), `loader.to`, and InnerTube direct fallback; parallelized Voice Chat entry with audio download/transcode, switched to `noSubscriber: 'play'` continuous PCM sink, coalesced Signal `assertSessions` + PN-to-LID rekey migration, removed `participantJoin`/`rosterUpdate` warmup storms, and raised `RELAY_SHED_ALL_BYTES` to `64_000`.
+› ./plugins/tools/playcall.js         ➔ Added `call_ended` handling when a group Voice Chat ends before initial audio preparation finishes.
+› ./utils/companionPlatform.js        ➔ Replaced custom auth shims with stock Baileys pass-through + minimal `smb_android` ESM hook, added `desktop` (`['Mac OS', 'Desktop', '14.4.1']`) profile for Regular WA + legacy `'android'` normalization, and added `MARIMO_DEVICE_PROFILE` override.
+› ./utils/pairingGuard.js             ➔ Scoped pairing guard normalization to `smb_android` (letting `desktop`/`web` use stock `sock.requestPairingCode`) and tightened `isIncompletePairingCreds` / `isAuthCredsComplete` guards.
+› index.js                            ➔ Removed custom `[AuthDebug]`/cross-profile toggle scaffolding, aligned pre-open `516` and `408` pairing-timeout cleanups to exit cleanly without triggering `429 rate-overlimit`.
+› ./plugins/tools/rvo.js              ➔ Updated View-Once fallback guidance to reference WhatsApp Business `smb_android`.
+› CHANGELOG.md                        ➔ Appended v2.0.7 release notes.
+
+✧ Metadata ✧
+
+› Version : 2.0.7
+› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys#9b5f118 / v1.4.13)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir
+
+---
+
+## [3.0.0] — Marimo v3.0.0
+› Hybrid Native Go VoIP Sidecar (`native/voip-core`), Isolated BotGuard WebPO Worker, Fast Offline Catch-Up, Unified Brat Canvas, YouTube Search+HD/MP3, & Per-Group NSFW Controls
+
+This major release overhauls Marimo across four pillars: (1) dead-dependency removal, RAM hygiene via an isolated short-lived BotGuard/JSDOM worker, SQLite `userDevicesCache` hydration, and high-throughput `offlineSync.js` batch draining; (2) complete replacement of legacy `node-datachannel` / Pure-Node VoIP modules with a static `CGO_ENABLED=0` Go sidecar (`native/voip-core`) plus `signalingV3.js` Make-Before-Break SFU handover and anti-`411`/`412` hardening; (3) consolidation of legacy fun plugins into a unified local-font Brat renderer (`!brat`), full YouTube search & HD MP4/MP3 downloader (`!yt`/`!yts`/`!play` integrated with `!pc`), per-group NSFW policy guards (`!nsfw` + `!chat nsfw`), and pure-fetch XNXX search/download (`!xnxx`); and (4) full `3.0.0` release alignment and multi-platform deployment documentation (`Windows x64` & `Linux x64`).
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. Core Cleanup, RAM Hygiene & Session Stability (Phase 1)
+    › Dependency Cleanup (`package.json`):
+      - Removed 4 unused npm dependencies (`@gradio/client`, `axios`, `ffmpeg`, `fluent-ffmpeg`).
+    › SQLite Schema Migration & `userDevicesCache` Hydration (`utils/store.js`, `index.js`):
+      - Added idempotent `chats.nsfwEnabled` column migration (`INTEGER NOT NULL DEFAULT 0`), `isChatNsfwEnabled(chatJid)` (5,000-entry bounded RAM cache backed by SQLite), and `setChatNsfw(chatJid, enabled)`.
+      - Added persistent `userDevicesCache` adapter hydration (`get` / `set` / `del` / `flushAll`) connected directly in `index.js` so USync device lists survive restarts without redundant network queries.
+    › High-Throughput Offline Sync Drainer (`utils/offlineSync.js`):
+      - Increased catch-up throughput (`OFFLINE_BATCH_SIZE_NORMAL = 100`, `OFFLINE_BATCH_SIZE_LARGE = 200` when `previewTotal > 1000`, `BATCH_PACING_MS = 10`, `MAX_BATCHES_PER_CONNECT = 500`) to drain large multi-thousand offline backlogs without stalls.
+    › Isolated Short-Lived WebPO Minter Worker (`utils/workers/webpoMinter.js`, `utils/youtubeAudio.js`):
+      - Moved `jsdom` + `bgutils-js` BotGuard execution out of the main Node event loop into a forked worker (`execArgv: []`) that exits immediately after returning `{ poToken, visitorData, mintedAt }`, eliminating lingering JSDOM heap pressure after YouTube requests.
+
+[+] 2. Native Go VoIP Sidecar & Signaling V3 Architecture (Phase 2)
+    › Zero-CGO Go Sidecar (`native/voip-core`, `scripts/build-voip.mjs`):
+      - Built pure-Go `marimo-voip-win-x64.exe` and `marimo-voip-linux-x64` binaries (`CGO_ENABLED=0`, `"build:voip": "node scripts/build-voip.mjs"`, `bin/` ignored in `.gitignore`).
+      - Protocol & Crypto (`native/voip-core/protocol/{crypto,stun}.go`): bit-exact implementations of `FormatParticipantID`, `HKDFSHA256`, `DeriveWasmParticipantSSRC`, `DeriveLocalStreamPlan`, `DeriveE2ESRTPKeys`, `ProtectAudioRTPPacket` / `UnprotectAudioRTPPacket` (AES-128-CTR + WARP MI HMAC-SHA1 tag), `EncodeXorRelayEndpoint`, `BuildWasmGroupStunAllocateRequest` (169B/195B token & 32-PID protobufs), and `BuildWhatsappPing`.
+      - Relay Transport (`native/voip-core/relay/transport.go`): dual-port UDP ICE-Lite race (`3480`/`3478`) with `USERNAME` > 255B (`pion/stun/v3`), RFC 7983 demuxer (DTLS `20..63` / STUN `< 20`), pinned SHA-256 `dtls.ClientWithOptions`, `sctp.ClientWithOptions` Stream 0 (`unordered`, `maxRetransmits = 0`), periodic STUN Allocate refresh + 5s WhatsApp Ping keepalive.
+      - Cross-OS Loopback IPC (`native/voip-core/main.go`): `stdin`/`stdout` JSON-lines control channel + `127.0.0.1:<audioPort>` TCP binary audio channel protected by 16-byte `authToken` (`subtle.ConstantTimeCompare`), 50-frame ring buffer, monotonic 60 ms adaptive pacer, atomic `switch_relay_atomic` swap, and `--kat` CLI self-test mode.
+    › Node.js V3 Signaling, Feeder & Observer (`utils/voip/{signalingV3,sidecarClient,opusFeeder}.js`, `utils/voiceChatObserver.js`, `utils/voipPlayer.js`):
+      - `GroupCallManagerV3` & `GroupCallSessionV3`: lightweight `<offer lightweight="1">` with `phash` and max `1` target (+ `412` fallback ladder), ignoring premature `<receipt>` stanzas on `TAG:<id>`, `411` ACK fallback via `preaccept` + `accept`, `tryJoinObserved` existing Voice Chat joining with 3-source relay discovery, `zapo`-parity MLow capabilities (`0xe4, 0xbb, 0x07` + `vc_init`), in-place `reregister_relay` refresh, Make-Before-Break `standby` -> `switch_relay_atomic` on changed relay `<group_update>`, `refresh_allocate` on PID changes, and 32-peer parallel `<enc_rekey>` with 3s per-device timeout tolerance.
+      - Upgraded `utils/voip/opusFeeder.js` with `libmlow-wasm-fork` 48 kHz Fullband CELT-in-MLow Float32 encoding (`96 kbps` CBR + clarity mastering EQ) for clean music playback in Group Voice Chats.
+      - Extended `utils/voiceChatObserver.js` with `observedGroupVoiceHints` and `recordIncomingVoiceChatMessage` (`messages.upsert` `callLogMesssage` / `LINKED_GROUP_CALL_START` stubs and ended-call hint clearing).
+      - Migrated `utils/voipPlayer.js` to `GroupCallManagerV3` and `createLiveOpusFrameStream` / `createFileOpusFrameStream`.
+      - Removed legacy `utils/voip/{customGroupCall,crypto,opusStream,signaling,resilientHost,stunProxy,pcmStream}.js` and uninstalled `node-datachannel` (`^0.33.7`) from `package.json`.
+
+[+] 3. Unified Plugins, Local Font Assets & NSFW Governance (Phase 3)
+    › Legacy Fun Cleanup: Permanently removed `plugins/fun/fakeXNXX.js`, `plugins/fun/bratg.js`, and `plugins/fun/brat2.js`.
+    › Unified Brat Canvas (`assets/fonts/LiberationSansNarrow-Regular.ttf`, `utils/bratRenderer.js`, `plugins/fun/brat.js`):
+      - Bundled official `LiberationSansNarrow-Regular.ttf` (`113,036` bytes), added `renderBratStatic` and `renderBratAnimated` (`< 500 KB` animated WebP via `ffmpeg-static`) with `white`/`green`/`black` themes and graceful local Apple emoji sprite fallback.
+      - Consolidated into `plugins/fun/brat.js` (`!brat`, `!bratvid`, `!brat2`) strictly adhering to `.agents/skills/plugin-builder/SKILL.md`.
+    › YouTube Search & Downloader + `!playcall` Integration (`utils/youtubeService.js`, `plugins/downloader/youtube.js`, `utils/voipPlayer.js`, `plugins/tools/playcall.js`):
+      - Added `searchYouTube`, `extractYouTubeVideoId`, and `resolveYouTubeDownload` enforcing non-live validation, `30 min` / `95 MB` video caps, and `60 min` / `60 MB` MP3 caps powered by `utils/youtubeAudio.js` SABR + muxing.
+      - Added `plugins/downloader/youtube.js` (`!yt`, `!youtube`, `!yts`, `!ytmp3`, `!ytmp4`, `!play`) and wired `searchYouTube()` into `playYouTubeInGroupCall()` so `!pc <judul lagu>` auto-plays top search results.
+    › Per-Group NSFW Toggle & Pure-Fetch XNXX (`config.json`, `plugins/tools/nsfw.js`, `plugins/owner/chatmanage.js`, `utils/xnxxScraper.js`, `plugins/downloader/xnxx.js`):
+      - Added `config.nsfw` (`enabled`, `allowPrivate`), `!nsfw [on|off|status]` group command, and `!chat nsfw` + `!listchat nsfw` + `- Mode NSFW` in `!chat info`.
+      - Added `utils/xnxxScraper.js` (pure `fetch` search/page regex parser, `HEAD Content-Length` 95 MB check with High->Low fallback, HLS FFmpeg remux) and NSFW-guarded `plugins/downloader/xnxx.js` (`!xnxx`, `!xnxxsearch`, `!xnxxdl`).
+
+[+] 4. Access Policy Engine, Role/Premium, Live Plugin Manager, Group Moderation & Zero-Key Downloaders
+    › Hardened Session & Anti-Bad-MAC Engine (`utils/sessionGuard.js`, `utils/store.js`, `index.js`):
+      - Added `ensureSqliteIntegrity` (startup `PRAGMA quick_check` + automatic `.bak` restore), `deepReviveAuthBuffers` (revives base64 & array Buffer JSON without misconverting sparse numeric maps), `validateAuthCredsIntegrity` (prevents corrupted `creds` writes), and `createHardenedSignalKeyStore` (serialized transactions + per-row corruption quarantine).
+      - Added `attachSessionHealthMonitor` (tracks repeated `CIPHERTEXT` / `Bad MAC` / `SenderKey` failures per peer/group and surgically resets only that peer's `session` or `sender-key` + `userDevicesCache` without touching bot `creds` or `pre-key`s) and `wrapResilientSendMessage` (single-retry surgical Signal reset on transient send errors).
+    › Command Access Policy, Roles & Premium (`utils/store.js`, `utils/accessManager.js`, `handler.js`, `plugins/owner/{cmdaccess,rolemanage,usermanage}.js`, `plugins/general/menu.js`):
+      - Added SQLite `command_rules` table + O(1) RAM cache (`enable`/`disable`, `free`/`premium` tier, `minRole`, `scope`, `allowedChats`/`deniedChats`, `allowedUsers`/`deniedUsers`, inherited automatically across plugin aliases) and `users` role (`user`/`mod`/`admin`) + timed/permanent `premiumUntil` expiry columns.
+      - Added `!cmdaccess` (`!setcmd`/`!cmd`), `!prem` (`!addprem`/`!delprem`/`!listprem`), `!role`, `[Prem]`/`[Off]` tags & caller tier in `!menu`, and `premium`/`role` filters in `!user`.
+    › Live Plugin Manager with Hot Reload (`utils/pluginManager.js`, `utils/hotreload.js`, `plugins/owner/pluginmanage.js`):
+      - Added `!plugin` (`!plugins`, `!getplugin`, `!addplugin`, `!delplugin`, `!reloadplugin`) with `node --check` pre-validation on temp files, atomic rollback on import failure, instant `invalidateCommandIndex()`, and fs-watcher suppression (`suppressPluginHotReload`) to eliminate double-reload races.
+    › Complete Group Management & Reaction Moderation (`utils/groupHelper.js`, `handler.js`, `plugins/group/{groupmanage,kick,add,delete,edit}.js`):
+      - Added full group permissions & moderation (`!group` / `!gc`: `info`, `open`/`close`, `lock`/`unlock`, `memberadd`, `approve`, `ephemeral`, `requests`/`approveall`/`rejectall`, `promote`/`demote`, `setname`/`setdesc`/`setpp`, `link`/`revoke`, `hidetag`/`tagall`, `reactmod`/`reactdel`/`reactkick`) plus `!kick`, `!add` (with `403` invite link fallback), `!del`, and `!edit`.
+      - Wired `sock.ev.on('messages.reaction', ...)` to hot-swappable `handleReactions()` in `handler.js` for instant admin/owner reaction-triggered message delete (`🗑️`/`❌`) and member kick (`👢`/`🚫`) with owner/bot/admin protection.
+    › Additional Zero-API-Key Scrapers & Cross-Platform Slide Carousels (`utils/mediaScrapers.js`, `utils/mediaDelivery.js`, `utils/myfunction.js`, `plugins/downloader/{youtube,tiktok,instagram,twitter,facebook,pinterest,soundcloud,threads}.js`):
+      - Added pure-scrape HD downloaders with automatic `MP3` delivery for Twitter/X (`!x`/`!tw` with quote-tweet fallback), Facebook (`!fb`), Pinterest + anonymous CSRF keyword search (`!pin`), SoundCloud + non-SNIP full-track search (`!sc`), and Threads (`!threads`), plus removed dead `kkinstagram.com` mirror and added 20-slide carousel probing + direct Instagram fallback.
+      - Added `utils/mediaDelivery.js` delivering all multi-media posts and searches (`!yts`, `!pin`, `!ig`, `!tt`, `!x`, `!threads`) via cross-platform WhatsApp `HSCROLL_CARDS` interactive slide carousels (strictly uniform `cta_url` or `quick_reply` buttons compatible with Regular Android, WA Business, iOS, and Web — zero `single_select` / `listMessage` / `externalAdReply`), smart `<= 10` batch chunking so 100% of slides are delivered, homogeneous photo/video splitting for iOS compatibility, WebP->JPEG normalization, and `interactiveResponseMessage` button parsing in `smsg()`.
+
+✧ File Modification Matrix (v2.0.7 vs v3.0.0) ✧
+
+› package.json & package-lock.json ➔ Bumped version to `3.0.0`; added `"build:voip": "node scripts/build-voip.mjs"` & `libmlow-wasm-fork`; removed `@gradio/client`, `axios`, `ffmpeg`, `fluent-ffmpeg`, and `node-datachannel`.
+› config.json & utils/logger.js     ➔ Updated `botVersion` and fallback version to `3.0.0`; added `nsfw` configuration block.
+› .gitignore                        ➔ Added `bin/` for compiled Go sidecar artifacts.
+› assets/fonts/LiberationSansNarrow-Regular.ttf ➔ NEW: Bundled open-source Narrow sans-serif font asset.
+› native/voip-core/**               ➔ NEW: Standalone `CGO_ENABLED=0` Go VoIP transport, protocol/crypto, and loopback IPC sidecar.
+› scripts/build-voip.mjs            ➔ NEW: Cross-OS `windows/amd64` and `linux/amd64` Go builder.
+› utils/workers/webpoMinter.js      ➔ NEW: Short-lived BotGuard JSDOM WebPO minter child worker.
+› utils/voip/{signalingV3,sidecarClient,opusFeeder}.js ➔ NEW: V3 signaling, sidecar process client, and loopback TCP Opus feeder (replacing legacy VoIP files).
+› utils/{store,offlineSync,voiceChatObserver,voipPlayer,youtubeAudio}.js ➔ Added `nsfwEnabled` & `userDevicesCache` hydration, fast offline batching, `messages.upsert` VC observer, Go sidecar VoIP integration, and YouTube search/video SABR support.
+› utils/{bratRenderer,youtubeService,xnxxScraper}.js ➔ NEW: Local Brat renderer, YouTube search/DL service, and XNXX pure-fetch scraper.
+› utils/{sessionGuard,pluginManager,groupHelper,mediaScrapers,mediaDelivery}.js ➔ NEW: Anti-Bad-MAC Signal session guard, live plugin manager, group moderation helpers, zero-key multi-platform scrapers, and cross-platform `HSCROLL_CARDS` carousel + WebP->JPEG delivery engine.
+› plugins/group/{groupmanage,kick,add,delete,edit}.js ➔ NEW: Complete group permissions, member management, message delete/edit, and reaction moderation configuration.
+› plugins/owner/{cmdaccess,rolemanage,pluginmanage}.js ➔ NEW: Per-command access policies, timed/permanent Premium & role manager, and live hot-reload plugin CRUD.
+› plugins/downloader/{twitter,facebook,pinterest,soundcloud,threads}.js ➔ NEW: Pure-scrape zero-API-key HD + MP3 downloaders for Twitter/X, Facebook, Pinterest, SoundCloud, and Threads.
+› plugins/fun/brat.js & plugins/tools/playcall.js & plugins/owner/chatmanage.js ➔ Unified Brat, song-title `!pc`, and `nsfw` management subcommands.
+› plugins/downloader/{youtube,xnxx}.js & plugins/tools/nsfw.js ➔ NEW: Unified YouTube command, pure-fetch XNXX command, and per-group NSFW toggle.
+› README.md & CHANGELOG.md          ➔ Updated to `v3.0.0` with Go build & Linux `/srv/botwa` deployment docs.
+
+✧ Metadata ✧
+
+› Version : 3.0.0
+› Engine  : @rexxhayanasidev/elaina-baileys (v1.5.1 / github:rexxzyid/elaina-baileys) + native/voip-core (Go CGO_ENABLED=0)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir

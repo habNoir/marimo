@@ -5,8 +5,10 @@
 
 import logger from './logger.js'
 
-const OFFLINE_BATCH_SIZE = 100
-const BATCH_PACING_MS = 25
+const OFFLINE_BATCH_SIZE_NORMAL = 100
+const OFFLINE_BATCH_SIZE_LARGE = 200
+const LARGE_OFFLINE_THRESHOLD = 1000
+const BATCH_PACING_MS = 10
 const WATCHDOG_INTERVAL_MS = 4000
 const IDLE_STALL_THRESHOLD_MS = 4000
 const MAX_BATCHES_PER_CONNECT = 500
@@ -31,6 +33,7 @@ export function bindOfflineSyncGuard(sock, options = {}) {
   let previewReceived = false
   let offlineDone = false
   let previewTotal = 0
+  let currentBatchTarget = OFFLINE_BATCH_SIZE_NORMAL
   let inBatchCount = 0
   let totalOfflineReceived = 0
   let batchesRequested = 0
@@ -41,6 +44,10 @@ export function bindOfflineSyncGuard(sock, options = {}) {
   let maxBatchWarned = false
   let watchdogTimer = null
   let batchDelayTimer = null
+
+  const getActiveBatchSize = () => (
+    previewTotal > LARGE_OFFLINE_THRESHOLD ? OFFLINE_BATCH_SIZE_LARGE : OFFLINE_BATCH_SIZE_NORMAL
+  )
 
   const clearTimers = () => {
     if (watchdogTimer) {
@@ -83,6 +90,8 @@ export function bindOfflineSyncGuard(sock, options = {}) {
     }
 
     inFlight = true
+    const batchSize = getActiveBatchSize()
+    currentBatchTarget = batchSize
     inBatchCount = 0
     batchesRequested += 1
     lastOfflineFrameAt = Date.now()
@@ -91,10 +100,11 @@ export function bindOfflineSyncGuard(sock, options = {}) {
       await sock.sendNode({
         tag: 'ib',
         attrs: {},
-        content: [{ tag: 'offline_batch', attrs: { count: String(OFFLINE_BATCH_SIZE) } }]
+        content: [{ tag: 'offline_batch', attrs: { count: String(batchSize) } }]
       })
 
-      if (!quiet && previewTotal > 500 && totalOfflineReceived > 0 && batchesRequested % 10 === 0) {
+      const progressInterval = previewTotal > LARGE_OFFLINE_THRESHOLD ? 25 : 10
+      if (!quiet && previewTotal > 500 && totalOfflineReceived > 0 && batchesRequested % progressInterval === 0) {
         logger.process(
           `Offline sync progress: ~${totalOfflineReceived}/${previewTotal} stanzas (batch #${batchesRequested})...`
         )
@@ -117,7 +127,7 @@ export function bindOfflineSyncGuard(sock, options = {}) {
     inBatchCount += 1
     totalOfflineReceived += 1
 
-    if (inBatchCount >= OFFLINE_BATCH_SIZE && !batchDelayTimer && !inFlight) {
+    if (inBatchCount >= currentBatchTarget && !batchDelayTimer && !inFlight) {
       inBatchCount = 0
       batchDelayTimer = setTimeout(() => {
         batchDelayTimer = null
@@ -140,6 +150,7 @@ export function bindOfflineSyncGuard(sock, options = {}) {
 
     previewReceived = true
     offlineDone = false
+    currentBatchTarget = OFFLINE_BATCH_SIZE_NORMAL
     inBatchCount = 0
     totalOfflineReceived = 0
     // Baileys sends the first offline_batch automatically when offline_preview arrives.
@@ -148,7 +159,7 @@ export function bindOfflineSyncGuard(sock, options = {}) {
     startedAt = Date.now()
     lastOfflineFrameAt = startedAt
 
-    if (!quiet && previewTotal > OFFLINE_BATCH_SIZE) {
+    if (!quiet && previewTotal > OFFLINE_BATCH_SIZE_NORMAL) {
       const parts = []
       if (msgCount) parts.push(`${msgCount} msg`)
       if (rcptCount) parts.push(`${rcptCount} receipt`)
@@ -180,7 +191,7 @@ export function bindOfflineSyncGuard(sock, options = {}) {
     const serverOfflineCount = Number(child?.attrs?.count || 0)
     const drained = serverOfflineCount || totalOfflineReceived
 
-    if (!quiet && (previewTotal > OFFLINE_BATCH_SIZE || batchesRequested > 1)) {
+    if (!quiet && (previewTotal > OFFLINE_BATCH_SIZE_NORMAL || batchesRequested > 1)) {
       const elapsedSec = startedAt ? ((Date.now() - startedAt) / 1000).toFixed(1) : '0.0'
       const statusSuffix = statusAcked > 0 ? `, ${statusAcked} status ACKed` : ''
       logger.success(

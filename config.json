@@ -1,7 +1,7 @@
 {
   "botName": "Marimo",
   "ownerName": "habNoir",
-  "botVersion": "2.0.6",
+  "botVersion": "3.0.0",
   "deviceProfile": "auto",
   "ownerNumbers": [
     "628138174768"
@@ -13,6 +13,10 @@
   "channelID": "120363429995207955@newsletter",
   "callDebug": false,
   "defaultGroupBlacklist": true,
+  "nsfw": {
+    "enabled": true,
+    "allowPrivate": true
+  },
   "autoUpdate": {
     "enabled": true,
     "autoApply": false,

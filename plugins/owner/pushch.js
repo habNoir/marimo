@@ -7,7 +7,7 @@ import {
   proto,
   prepareWAMessageMedia,
   generateWAMessageFromContent
-} from '@rexxhayanasi/elaina-baileys'
+} from '@rexxhayanasidev/elaina-baileys'
 import {
   downloadMedia,
   convertBufferToPtt,

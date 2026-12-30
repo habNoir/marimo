@@ -3,7 +3,7 @@
  * High-speed message dispatcher with O(1) command lookup, deduplication, and access checks.
  */
 
-import { jidNormalizedUser } from '@rexxhayanasi/elaina-baileys'
+import { jidNormalizedUser } from '@rexxhayanasidev/elaina-baileys'
 import logger from './utils/logger.js'
 import store from './utils/store.js'
 import { executePlugin } from './utils/errorHandler.js'
@@ -14,7 +14,14 @@ import {
   isUnavailableViewOnceStub,
   recordUnavailableViewOnce
 } from './utils/myfunction.js'
-import { evaluateIncomingAccess } from './utils/accessManager.js'
+import {
+  evaluateIncomingAccess,
+  evaluateCommandPolicy,
+  getBlacklistAuditStatus,
+  validateSenderIdentity,
+  resolveIdentity,
+  isProtectedTarget
+} from './utils/accessManager.js'
 
 const BOT_START_TIME = Date.now()
 let LAST_CONNECTED_AT = BOT_START_TIME
@@ -277,7 +284,8 @@ export async function handleMessages(sock, rawM, plugins) {
   if (!matchedPrefix) {
     if (msgId) store.markMessageProcessed(chat, msgId, false)
     const cachedGroup = m.isGroup ? getGroupForLog(sock, chat) : null
-    logger.message(rawM, sock, cachedGroup)
+    const blacklist = getBlacklistAuditStatus(chat, m.sender, m.senderAlt)
+    logger.message(rawM, sock, cachedGroup, { blacklist })
     return
   }
 
@@ -289,7 +297,14 @@ export async function handleMessages(sock, rawM, plugins) {
   if (!matchedPlugin) {
     if (msgId) store.markMessageProcessed(chat, msgId, false)
     const cachedGroup = m.isGroup ? getGroupForLog(sock, chat) : null
-    logger.message(rawM, sock, cachedGroup)
+    const blacklist = getBlacklistAuditStatus(chat, m.sender, m.senderAlt)
+    logger.message(rawM, sock, cachedGroup, { blacklist })
+    return
+  }
+
+  // Reject invalid/bot/channel/malformed senders strictly before writing state or executing plugins.
+  const senderCheck = validateSenderIdentity(m)
+  if (!senderCheck.valid) {
     return
   }
 
@@ -320,10 +335,8 @@ export async function handleMessages(sock, rawM, plugins) {
       for (let i = 0; i < participants.length; i++) {
         const p = participants[i]
         if (p.admin === 'admin' || p.admin === 'superadmin') {
-          const normId = jidNormalizedUser(p.id)
-          const altId = p.jid ? jidNormalizedUser(p.jid) : ''
-          if (senderAliases.has(normId) || (altId && senderAliases.has(altId))) isAdmin = true
-          if (botAliases.has(normId) || (altId && botAliases.has(altId))) isBotAdmin = true
+          if (participantMatchesAliases(p, senderAliases)) isAdmin = true
+          if (participantMatchesAliases(p, botAliases)) isBotAdmin = true
         }
       }
     }
@@ -338,6 +351,32 @@ export async function handleMessages(sock, rawM, plugins) {
 
   const access = await evaluateIncomingAccess(sock, m, command, matchedPlugin, groupMetadata)
   if (!access.allowed) {
+    if (
+      access.reason === 'chat_blacklist' ||
+      access.reason === 'group_default_blacklist' ||
+      access.reason === 'user_blacklist'
+    ) {
+      const labelMap = {
+        chat_blacklist: 'CHAT BLACKLIST',
+        group_default_blacklist: 'GROUP DEFAULT BLACKLIST',
+        user_blacklist: 'USER BLACKLIST'
+      }
+      const scopeMap = {
+        chat_blacklist: 'chat',
+        group_default_blacklist: 'group_default',
+        user_blacklist: 'user'
+      }
+      const cachedGroup = groupMetadata || (m.isGroup ? getGroupForLog(sock, chat) : null)
+      logger.message(rawM, sock, cachedGroup, {
+        blacklist: {
+          isBlacklisted: true,
+          scope: scopeMap[access.reason],
+          label: labelMap[access.reason],
+          reason: access.entry?.reason || null
+        },
+        blockedCommand: `${matchedPrefix}${command}`
+      })
+    }
     if (access.reason === 'unregistered_warn' && access.warningText) {
       if (m.isGroup) {
         await sock.sendMessage(m.sender, { text: access.warningText }).catch(() => {})
@@ -353,6 +392,14 @@ export async function handleMessages(sock, rawM, plugins) {
     args,
     groupMetadata
   })
+
+  const policy = evaluateCommandPolicy(command, matchedPlugin, m, access.identity)
+  if (!policy.allowed) {
+    if (policy.replyText) {
+      return await m.reply(policy.replyText)
+    }
+    return
+  }
 
   const permMsgs = config.messages?.permission || {}
 
@@ -374,7 +421,7 @@ export async function handleMessages(sock, rawM, plugins) {
       `*Konteks Tidak Sesuai*\n\nPerintah ini hanya dapat digunakan di chat pribadi.`
     )
   }
-  if (matchedPlugin.admin && !m.isAdmin) {
+  if (matchedPlugin.admin && !m.isAdmin && !m.isOwner) {
     return await m.reply(
       permMsgs.admin ||
       `*Izin Diperlukan*\n\nPerintah ini hanya dapat digunakan oleh admin grup.`
@@ -398,8 +445,150 @@ export async function handleMessages(sock, rawM, plugins) {
   })
 }
 
+const reactionDedupMap = new Map()
+const REACTION_DEDUP_TTL_MS = 15 * 1000
+const REACTION_DEDUP_MAX = 500
+
+function isDuplicateReaction(key) {
+  const now = Date.now()
+  const prev = reactionDedupMap.get(key)
+  if (prev && now - prev < REACTION_DEDUP_TTL_MS) return true
+  if (reactionDedupMap.size >= REACTION_DEDUP_MAX) {
+    reactionDedupMap.delete(reactionDedupMap.keys().next().value)
+  }
+  reactionDedupMap.set(key, now)
+  return false
+}
+
+function participantMatchesAliases(participant, aliasSet) {
+  if (!participant || !aliasSet?.size) return false
+  const ids = [participant.id, participant.jid, participant.lid, participant.phoneNumber]
+  for (let i = 0; i < ids.length; i++) {
+    if (!ids[i]) continue
+    try {
+      if (aliasSet.has(jidNormalizedUser(ids[i]))) return true
+    } catch {
+      if (aliasSet.has(ids[i])) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Handles reaction-triggered group moderation (delete message & kick member) for authorized admins/owner.
+ */
+export async function handleReactions(sock, events) {
+  if (!sock?.user || !Array.isArray(events) || events.length === 0) return
+
+  const config = getConfig()
+  const ownerNumbers = Array.isArray(config.ownerNumbers) ? config.ownerNumbers : []
+  const botJid = jidNormalizedUser(sock.user.id)
+  const botLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : ''
+  const botAliases = new Set(store.getAllAliases(botJid, botLid))
+
+  for (const item of events) {
+    const targetKey = item?.key
+    const reaction = item?.reaction
+    const emoji = String(reaction?.text || '').trim()
+    if (!emoji || !targetKey?.id) continue
+
+    const chat = targetKey.remoteJid || reaction?.key?.remoteJid || ''
+    if (!chat || !chat.endsWith('@g.us')) continue
+
+    const reactCfg = store.getChatReactMod(chat)
+    if (!reactCfg?.enabled) continue
+
+    const isDel = reactCfg.delEmojis.includes(emoji)
+    const isKick = !isDel && reactCfg.kickEmojis.includes(emoji)
+    if (!isDel && !isKick) continue
+
+    const reactMsgKey = reaction?.key || {}
+    const reactorRaw = reactMsgKey.fromMe
+      ? botJid
+      : (reactMsgKey.participant || reactMsgKey.remoteJid || '')
+    const reactorAlt = reactMsgKey.fromMe ? botLid : (reactMsgKey.participantAlt || null)
+    if (!reactorRaw) continue
+
+    const actionName = isDel ? 'del' : 'kick'
+    const dedupKey = `${chat}:${targetKey.id}:${reactorRaw}:${actionName}`
+    if (isDuplicateReaction(dedupKey)) continue
+
+    const reactorIdentity = await resolveIdentity(sock, reactorRaw, reactorAlt)
+    const reactorAliases = new Set(store.getAllAliases(reactorRaw, reactorIdentity.altJid || reactorAlt))
+    const reactorNum = (reactorIdentity.pnJid || reactorRaw).replace(/[^0-9]/g, '')
+    const isOwner = Boolean(
+      reactMsgKey.fromMe ||
+      ownerNumbers.includes(reactorNum) ||
+      isProtectedTarget(sock, reactorIdentity)
+    )
+
+    const groupMetadata = getCachedGroupOnly(chat) || await resolveGroupMetadata(sock, chat)
+    if (!groupMetadata?.participants?.length) continue
+
+    const participants = groupMetadata.participants
+    let isReactorAdmin = false
+    let isBotAdmin = false
+    for (let i = 0; i < participants.length; i++) {
+      const p = participants[i]
+      if (p.admin === 'admin' || p.admin === 'superadmin') {
+        if (participantMatchesAliases(p, reactorAliases)) isReactorAdmin = true
+        if (participantMatchesAliases(p, botAliases)) isBotAdmin = true
+      }
+    }
+
+    if (!isReactorAdmin && !isOwner) continue
+
+    const storedRecord = store.getMessageRecord(chat, targetKey.id)
+    const targetParticipant = targetKey.participant || storedRecord?.participant || null
+    const targetFromMe = Boolean(
+      targetKey.fromMe ||
+      storedRecord?.fromMe ||
+      (targetParticipant && botAliases.has(jidNormalizedUser(targetParticipant)))
+    )
+
+    if (isDel) {
+      if (!targetFromMe && !isBotAdmin) continue
+      const deleteKey = {
+        remoteJid: chat,
+        fromMe: targetFromMe,
+        id: targetKey.id,
+        ...(!targetFromMe && targetParticipant ? { participant: targetParticipant } : {})
+      }
+      try {
+        await sock.sendMessage(chat, { delete: deleteKey })
+        logger.info(`[ReactMod] Deleted message ${targetKey.id} in ${chat} by ${reactorRaw}`)
+      } catch (err) {
+        logger.warn(`[ReactMod] Delete failed in ${chat}: ${err?.message || err}`)
+      }
+      continue
+    }
+
+    if (isKick) {
+      if (!isBotAdmin || !targetParticipant || targetFromMe) continue
+
+      const targetIdentity = await resolveIdentity(sock, targetParticipant)
+      if (isProtectedTarget(sock, targetIdentity)) continue
+
+      const targetAliases = new Set(store.getAllAliases(targetParticipant, targetIdentity.altJid))
+      const targetParticipantObj = participants.find((p) => participantMatchesAliases(p, targetAliases))
+      if (!targetParticipantObj) continue
+      if (targetParticipantObj.admin === 'admin' || targetParticipantObj.admin === 'superadmin') continue
+
+      try {
+        await sock.groupParticipantsUpdate(chat, [targetParticipantObj.id], 'remove')
+        invalidateGroupCache(chat)
+        logger.info(`[ReactMod] Kicked ${targetParticipantObj.id} from ${chat} by ${reactorRaw}`)
+      } catch (err) {
+        logger.warn(`[ReactMod] Kick failed in ${chat}: ${err?.message || err}`)
+      }
+    }
+  }
+}
+
 export default {
   handleMessages,
+  handleReactions,
   markSocketConnected,
-  invalidateCommandIndex
+  invalidateCommandIndex,
+  invalidateGroupCache
 }

@@ -3,7 +3,7 @@
  * Owner CRM debugging suite for Protobuf inspection, XML stanza extraction, and message replay.
  */
 
-import { proto } from '@rexxhayanasi/elaina-baileys'
+import { proto } from '@rexxhayanasidev/elaina-baileys'
 import crmstore from '../../utils/crmstore.js'
 
 const ignoredTags = new Set(['device-identity', 'quality_control', 'enc', 'hsm', 'verified_name', 'multicast', 'reporting', 'unavailable', 'rcat'])

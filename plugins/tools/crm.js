@@ -3,7 +3,7 @@
  * Builds and dispatches interactive WhatsApp relay messages for lists, buttons, cards, and media.
  */
 
-import { generateWAMessageFromContent } from '@rexxhayanasi/elaina-baileys'
+import { generateWAMessageFromContent } from '@rexxhayanasidev/elaina-baileys'
 import { getConfig } from '../../utils/myfunction.js'
 
 const ALLOWED_TYPES = ['list', 'buttons', 'card', 'interactive', 'location', 'contact', 'newsletter', 'order']

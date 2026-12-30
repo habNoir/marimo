@@ -3,7 +3,7 @@
  * Owner command to manage groups and chats across blacklist, whitelist, mute, bypass, and sync.
  */
 
-import { jidNormalizedUser } from '@rexxhayanasi/elaina-baileys'
+import { jidNormalizedUser } from '@rexxhayanasidev/elaina-baileys'
 import store from '../../utils/store.js'
 import {
   isDefaultGroupBlacklistEnabled,
@@ -42,6 +42,7 @@ const VALID_SUBCMDS = [
   'defaultbl',
   'defaultblacklist',
   'modegrup',
+  'nsfw',
   'sync'
 ]
 
@@ -60,7 +61,8 @@ const LIST_FILTERS = {
   mute: { key: 'mute', label: 'Mute' },
   muted: { key: 'mute', label: 'Mute' },
   bebas: { key: 'bypass', label: 'Bebas Registrasi' },
-  bypass: { key: 'bypass', label: 'Bebas Registrasi' }
+  bypass: { key: 'bypass', label: 'Bebas Registrasi' },
+  nsfw: { key: 'nsfw', label: 'NSFW Aktif' }
 }
 
 const ON_KEYWORDS = new Set(['on', 'aktif', 'enable', '1', 'true'])
@@ -112,7 +114,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
       `- Dalam Mode Mute : \`${counts.muted}\`\n` +
       `- Bebas Registrasi : \`${counts.bypassRegister}\`\n\n` +
       `*Perintah Tersedia:*\n` +
-      `- \`${usedPrefix}${command} list [grup|pribadi|blacklist|izin|mute|bebas] [hal]\` : Daftar lengkap chat\n` +
+      `- \`${usedPrefix}${command} list [grup|pribadi|blacklist|izin|mute|bebas|nsfw] [hal]\` : Daftar lengkap chat\n` +
       `- \`${usedPrefix}${command} cari <kata_kunci>\` : Cari nama grup/chat atau JID\n` +
       `- \`${usedPrefix}${command} info [target|#no|here]\` : Detail lengkap status chat\n` +
       `- \`${usedPrefix}${command} allow [target|#no]\` : Izinkan grup (keluar dari blacklist)\n` +
@@ -122,6 +124,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
       `- \`${usedPrefix}${command} mute [target|#no] [durasi] [alasan]\` : Bisukan respon bot di chat\n` +
       `- \`${usedPrefix}${command} unmute [target|#no]\` : Aktifkan kembali respon bot\n` +
       `- \`${usedPrefix}${command} bypass [target|#no] <on|off>\` : Bebaskan/wajibkan \`!register\`\n` +
+      `- \`${usedPrefix}${command} nsfw [target|#no|here] <on|off>\` : Atur mode NSFW chat/grup\n` +
       `- \`${usedPrefix}${command} sync [target|#no]\` : Sinkronkan metadata grup dari WhatsApp`
     )
   }
@@ -132,7 +135,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
       `*Subperintah Tidak Valid*\n\n` +
       `Opsi \`${subCmd}\` tidak dikenali untuk \`${usedPrefix}${command}\`.\n\n` +
       `*Opsi Tersedia:*\n` +
-      `- \`list\`, \`cari\`, \`info\`, \`allow\`, \`blacklist\`, \`unblacklist\`, \`defaultbl\`, \`mute\`, \`unmute\`, \`bypass\`, \`sync\`\n\n` +
+      `- \`list\`, \`cari\`, \`info\`, \`allow\`, \`blacklist\`, \`unblacklist\`, \`defaultbl\`, \`mute\`, \`unmute\`, \`bypass\`, \`nsfw\`, \`sync\`\n\n` +
       `*Contoh:*\n` +
       `\`${usedPrefix}${command} list grup\``
     )
@@ -204,7 +207,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
             `*Filter Chat Tidak Valid*\n\n` +
             `Filter \`${arg0}\` tidak dikenali.\n\n` +
             `*Filter Tersedia:*\n` +
-            `- \`all\` / \`grup\` / \`pribadi\` / \`blacklist\` / \`izin\` / \`mute\` / \`bebas\`\n\n` +
+            `- \`all\` / \`grup\` / \`pribadi\` / \`blacklist\` / \`izin\` / \`mute\` / \`bebas\` / \`nsfw\`\n\n` +
             `*Contoh:*\n` +
             `\`${usedPrefix}listchat grup 1\``
           )
@@ -275,6 +278,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
       else if (c.type === 'group' && c.whitelisted) badges.push('Diizinkan')
       if (c.muted) badges.push(`Mute: ${formatRemaining(c.mutedUntil)}`)
       if (c.bypassRegister) badges.push('Bebas Reg')
+      if (c.nsfwEnabled) badges.push('NSFW')
       if (badges.length === 0) badges.push('Aktif')
 
       const memberSuffix = c.participantCount !== null ? ` | \`${c.participantCount}\` anggota` : ''
@@ -332,6 +336,58 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
       `- Nama Grup : ${meta?.subject || '-'}\n` +
       `- JID : \`${targetGroup}\`\n` +
       `- Anggota : \`${memberCount}\``
+    )
+  }
+
+  // Subcommand: toggle per-chat NSFW mode.
+  if (subCmd === 'nsfw') {
+    const firstTok = String(subArgs[0] || '').trim().toLowerCase()
+    let targetJid = null
+    let modeTok = ''
+
+    if (ON_KEYWORDS.has(firstTok) || OFF_KEYWORDS.has(firstTok)) {
+      targetJid = m.chat
+      modeTok = firstTok
+    } else if (subArgs.length >= 1) {
+      const targetRes = resolveCommandTarget(m, [subArgs[0]], {
+        allowCurrentChatFallback: false,
+        indexList: allChats,
+        indexToTarget: (c) => ({ targetJid: c.jid, type: 'chat' })
+      })
+      if (!targetRes.ok) {
+        return await m.reply(
+          `*Format NSFW Tidak Valid*\n\n` +
+          `Gunakan \`on\` atau \`off\` setelah target (atau langsung di chat target).\n\n` +
+          `*Format:*\n` +
+          `- \`${usedPrefix}${command} nsfw <on|off>\` (chat saat ini)\n` +
+          `- \`${usedPrefix}${command} nsfw <here|#nomor|jid> <on|off>\`\n\n` +
+          `*Contoh:*\n` +
+          `\`${usedPrefix}${command} nsfw #1 on\``
+        )
+      }
+      targetJid = targetRes.targetJid
+      modeTok = String(subArgs[1] || '').trim().toLowerCase()
+    }
+
+    if (!modeTok || (!ON_KEYWORDS.has(modeTok) && !OFF_KEYWORDS.has(modeTok))) {
+      return await m.reply(
+        `*Mode NSFW Diperlukan*\n\n` +
+        `Tentukan mode \`on\` (aktif) atau \`off\` (nonaktif).\n\n` +
+        `*Contoh:*\n` +
+        `- \`${usedPrefix}${command} nsfw on\`\n` +
+        `- \`${usedPrefix}${command} nsfw #1 off\``
+      )
+    }
+
+    const enabled = ON_KEYWORDS.has(modeTok)
+    const identity = await resolveIdentity(conn, targetJid)
+    store.setChatNsfw(identity.primaryJid, enabled)
+
+    return await m.reply(
+      `*Pengaturan NSFW Chat Diperbarui*\n\n` +
+      `${identity.name ? `- Nama : ${identity.name}\n` : ''}` +
+      `- Target : \`${identity.primaryJid}\`\n` +
+      `- Mode NSFW : \`${enabled ? 'Aktif' : 'Nonaktif'}\``
     )
   }
 
@@ -457,6 +513,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
 
     lines.push(`- Bebas Registrasi : \`${chatRow?.bypassRegister ? 'Aktif' : 'Nonaktif'}\``)
     lines.push(`- Notifikasi Gempa : \`${gempaOn ? 'Aktif' : 'Nonaktif'}\``)
+    lines.push(`- Mode NSFW : \`${chatRow?.nsfwEnabled ? 'Aktif' : 'Nonaktif'}\``)
 
     lines.push('')
     lines.push('*Aktivitas:*')
@@ -611,8 +668,8 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
 }
 
 handler.help = [
-  'chat [list|cari|info|allow|blacklist|unblacklist|defaultbl|mute|unmute|bypass|sync]',
-  'listchat [grup|pribadi|blacklist|izin|mute|bebas] [halaman]'
+  'chat [list|cari|info|allow|blacklist|unblacklist|defaultbl|mute|unmute|bypass|nsfw|sync]',
+  'listchat [grup|pribadi|blacklist|izin|mute|bebas|nsfw] [halaman]'
 ]
 handler.tags = ['owner']
 handler.command = ['chat', 'chatmanage', 'listchat']

@@ -1,13 +1,12 @@
 /**
  * @file utils/companionPlatform.js
- * Companion profile detection, SMB_ANDROID ESM load hook, and hint persistence.
+ * Companion profile config, standalone ClientPayload Android login spoof, and hint persistence.
  */
 
 import fs from 'node:fs'
-import module from 'node:module'
 import path from 'node:path'
 
-export const VALID_DEVICE_PROFILES = ['auto', 'android', 'smb_android', 'web']
+export const VALID_DEVICE_PROFILES = ['auto', 'desktop', 'web', 'smb_android']
 
 const HINT_FILE_REL = path.join('database', 'companion-hint.json')
 const DETECT_TIMEOUT_MS = 4500
@@ -20,137 +19,112 @@ const PROFILE_CONFIGS = {
     id: 'web',
     label: 'Web Browser (Chrome Desktop)',
     browser: ['Mac OS', 'Chrome', '14.4.1'],
-    companionPlatform: 'web',
-    supportsViewOnce: false
+    companionPlatform: 'web'
   },
-  android: {
-    id: 'android',
-    label: 'WhatsApp Biasa (Android Companion)',
-    browser: ['Android', 'Chrome', '14.0.0'],
-    companionPlatform: 'android',
-    supportsViewOnce: true
+  desktop: {
+    id: 'desktop',
+    label: 'WhatsApp Desktop (Universal Companion)',
+    browser: ['Mac OS', 'Chrome', '14.4.1'],
+    companionPlatform: 'desktop'
   },
   smb_android: {
     id: 'smb_android',
     label: 'WhatsApp Business (SMB Android Companion)',
     browser: ['Android', 'Chrome', '14.0.0'],
-    companionPlatform: 'smb_android',
-    supportsViewOnce: true
+    companionPlatform: 'smb_android'
   }
 }
 
-let hookInstalled = false
-let hookActive = false
-
 /**
- * Returns true if the loaded URL points to Baileys validate-connection module.
+ * Returns true when runtime ClientPayload Android login spoofing is enabled.
+ * Disable by setting env RVO_PATCH=0 or MARIMO_ANDROID_SPOOF=0.
  */
-export function isValidateConnectionUrl(url) {
-  return Boolean(
-    url &&
-    (url.endsWith('/src/protocol/validate-connection.js') || url.endsWith('/src/Utils/validate-connection.js'))
-  )
+export function isClientPayloadSpoofEnabled() {
+  return process.env.RVO_PATCH !== '0' && process.env.MARIMO_ANDROID_SPOOF !== '0'
 }
 
-/**
- * Patches validate-connection source in memory so smb_android emits SMB_ANDROID with webInfo.
- */
-export function patchValidateConnectionSource(source) {
-  if (typeof source !== 'string' || !source) return null
-
-  const variants = [
-    {
-      platformPattern:
-        /platform:\s*isAndroidBrowser\(config\.browser\)\s*\?\s*proto\.ClientPayload\.UserAgent\.Platform\.ANDROID\s*:\s*proto\.ClientPayload\.UserAgent\.Platform\.WEB\s*,/,
-      webInfoPattern:
-        /if\s*\(\s*!isAndroidBrowser\(config\.browser\)\s*\)\s*\{/,
-      platformReplacement:
-        "platform: config.companionPlatform === 'smb_android' ? proto.ClientPayload.UserAgent.Platform.SMB_ANDROID : isAndroidBrowser(config.browser) ? proto.ClientPayload.UserAgent.Platform.ANDROID : proto.ClientPayload.UserAgent.Platform.WEB,",
-      webInfoReplacement:
-        "if (config.companionPlatform === 'smb_android' || !isAndroidBrowser(config.browser)) {"
-    },
-    {
-      platformPattern:
-        /platform:\s*config\.browser\[1\]\.toLocaleLowerCase\(\)\.includes\(['"]android['"]\)\s*\?\s*proto\.ClientPayload\.UserAgent\.Platform\.ANDROID\s*:\s*proto\.ClientPayload\.UserAgent\.Platform\.WEB\s*,/,
-      webInfoPattern:
-        /if\s*\(\s*!config\.browser\[1\]\.toLocaleLowerCase\(\)\.includes\(['"]android['"]\)\s*\)\s*\{/,
-      platformReplacement:
-        "platform: config.companionPlatform === 'smb_android' ? proto.ClientPayload.UserAgent.Platform.SMB_ANDROID : config.browser[1].toLocaleLowerCase().includes('android') ? proto.ClientPayload.UserAgent.Platform.ANDROID : proto.ClientPayload.UserAgent.Platform.WEB,",
-      webInfoReplacement:
-        "if (config.companionPlatform === 'smb_android' || !config.browser[1].toLocaleLowerCase().includes('android')) {"
-    }
-  ]
-
-  for (const v of variants) {
-    if (v.platformPattern.test(source) && v.webInfoPattern.test(source)) {
-      return source
-        .replace(v.platformPattern, v.platformReplacement)
-        .replace(v.webInfoPattern, v.webInfoReplacement)
-    }
+function withDynamicCapabilities(profile) {
+  const spoofEnabled = isClientPayloadSpoofEnabled()
+  return {
+    ...profile,
+    supportsViewOnce: profile.id === 'smb_android' ? true : spoofEnabled,
+    androidLoginSpoof: spoofEnabled
   }
-  return null
 }
 
-const SMB_HOOK_LOADER_SOURCE =
-  "import fs from 'node:fs'\n" +
-  isValidateConnectionUrl.toString() + '\n' +
-  patchValidateConnectionSource.toString() + '\n' +
-  'export function load(url, context, nextLoad) {\n' +
-  '  if (isValidateConnectionUrl(url)) {\n' +
-  '    try {\n' +
-  "      const patched = patchValidateConnectionSource(fs.readFileSync(new URL(url), 'utf8'))\n" +
-  "      if (patched) return { format: 'module', source: patched, shortCircuit: true }\n" +
-  '    } catch {}\n' +
-  '  }\n' +
-  '  return nextLoad(url, context)\n' +
-  '}\n'
-
 /**
- * Installs an in-memory ESM load hook before Baileys imports for SMB_ANDROID linking.
+ * Wraps proto.ClientPayload.encode once so logged-in sessions present Android UserAgent
+ * (enabling View-Once, Grup Pesan Terbatas, and VoIP) while keeping initial registration
+ * (devicePairingData) clean as Desktop/Web across Regular and Business accounts.
  */
-export function installCompanionPlatformHook() {
-  if (hookInstalled) return hookActive
-  hookInstalled = true
+export function installClientPayloadSpoof(protoObj, options = {}) {
+  const CP = protoObj?.ClientPayload
+  if (!CP || typeof CP.encode !== 'function') {
+    return { patched: false, alreadyPatched: false }
+  }
 
-  try {
-    if (typeof module.registerHooks === 'function') {
-      module.registerHooks({
-        load(url, context, nextLoad) {
-          if (isValidateConnectionUrl(url)) {
-            try {
-              const patched = patchValidateConnectionSource(fs.readFileSync(new URL(url), 'utf8'))
-              if (patched) return { format: 'module', source: patched, shortCircuit: true }
-            } catch {}
-          }
-          return nextLoad(url, context)
+  if (CP.__marimoSpoofPatched) {
+    if (typeof options.getPreferredPlatform === 'function') {
+      CP.__marimoGetPreferredPlatform = options.getPreferredPlatform
+    }
+    return { patched: true, alreadyPatched: true }
+  }
+
+  CP.__marimoGetPreferredPlatform =
+    typeof options.getPreferredPlatform === 'function' ? options.getPreferredPlatform : () => 'desktop'
+
+  const origEncode = CP.encode
+
+  CP.encode = function marimoSpoofedClientPayloadEncode(message, writer) {
+    try {
+      if (isClientPayloadSpoofEnabled() && message?.userAgent && !message.devicePairingData) {
+        const preferred = String(CP.__marimoGetPreferredPlatform?.() || '').trim().toLowerCase()
+        const platformEnum = CP.UserAgent?.Platform || {}
+        const ANDROID = platformEnum.ANDROID ?? 0
+        const SMB_ANDROID = platformEnum.SMB_ANDROID ?? 10
+        const useSmbAndroid = preferred === 'smb_android' || message.userAgent.platform === SMB_ANDROID
+
+        const prevAgent = message.userAgent
+        const spoofedUserAgent = {
+          ...prevAgent,
+          platform: useSmbAndroid ? SMB_ANDROID : ANDROID,
+          osVersion: !prevAgent.osVersion || prevAgent.osVersion === '0.1' ? '13' : prevAgent.osVersion,
+          device: !prevAgent.device || prevAgent.device === 'Desktop' ? 'Android' : prevAgent.device,
+          osBuildNumber:
+            !prevAgent.osBuildNumber || prevAgent.osBuildNumber === '0.1' ? '13' : prevAgent.osBuildNumber
         }
-      })
-      hookActive = true
-      return true
-    }
 
-    if (typeof module.register === 'function') {
-      module.register('data:text/javascript,' + encodeURIComponent(SMB_HOOK_LOADER_SOURCE))
-      hookActive = true
-      return true
-    }
+        const spoofedMessage = {
+          ...message,
+          userAgent: spoofedUserAgent
+        }
+        delete spoofedMessage.webInfo
 
-    return false
-  } catch {
-    return false
+        return origEncode.call(this, spoofedMessage, writer)
+      }
+    } catch {}
+
+    return origEncode.call(this, message, writer)
   }
-}
 
-export function isSmbAndroidHookSupported() {
-  return hookActive || typeof module.registerHooks === 'function' || typeof module.register === 'function'
+  CP.__marimoSpoofPatched = true
+  return { patched: true, alreadyPatched: false }
 }
 
 export function normalizeDeviceProfile(raw) {
   const clean = String(raw || '').trim().toLowerCase()
+  if (clean === 'android') return 'desktop'
   return VALID_DEVICE_PROFILES.includes(clean) ? clean : 'auto'
 }
 
 export function getConfiguredDeviceProfile(rootDir = process.cwd()) {
+  const envProfile = String(process.env.MARIMO_DEVICE_PROFILE || '').trim().toLowerCase()
+  if (envProfile) {
+    const normalizedEnv = normalizeDeviceProfile(envProfile)
+    if (normalizedEnv !== 'auto' || envProfile === 'auto') {
+      return normalizedEnv
+    }
+  }
   try {
     const cfgPath = path.resolve(rootDir, 'config.json')
     if (fs.existsSync(cfgPath)) {
@@ -227,7 +201,7 @@ export async function detectAccountProfile({
 
         if (BUSINESS_OG_PATTERN.test(ogDesc) || BUSINESS_OG_PATTERN.test(metaDesc)) {
           return {
-            profile: 'smb_android',
+            profile: 'desktop',
             accountType: 'business',
             source: 'wa.me',
             displayName: ogTitle || null
@@ -236,7 +210,7 @@ export async function detectAccountProfile({
 
         if (ogDesc.toLowerCase().includes('whatsapp: more than')) {
           return {
-            profile: 'web',
+            profile: 'desktop',
             accountType: 'regular',
             source: 'wa.me',
             displayName: null
@@ -250,13 +224,12 @@ export async function detectAccountProfile({
     }
   }
 
-  // Reuse cached platform hint when phone number matches or during QR setup.
   if (hint?.platform) {
     const hintPhone = String(hint.phoneNumber || '').replace(/[^0-9]/g, '')
     if (!digits || !hintPhone || digits === hintPhone) {
       const biz = isBusinessPlatformName(hint.platform)
       return {
-        profile: biz ? 'smb_android' : 'web',
+        profile: 'desktop',
         accountType: biz ? 'business' : 'regular',
         source: 'hint',
         displayName: null
@@ -265,7 +238,7 @@ export async function detectAccountProfile({
   }
 
   return {
-    profile: 'web',
+    profile: 'desktop',
     accountType: 'regular',
     source: 'default',
     displayName: null
@@ -280,28 +253,29 @@ export function getCompanionProfileConfig(profileId, creds = null, rootDir = pro
   if (normalized === 'auto') {
     const saved = normalizeDeviceProfile(creds?.companionProfile)
     if (saved !== 'auto' && PROFILE_CONFIGS[saved]) {
-      return PROFILE_CONFIGS[saved]
+      return withDynamicCapabilities(PROFILE_CONFIGS[saved])
     }
     const configured = getConfiguredDeviceProfile(rootDir)
     if (configured !== 'auto' && PROFILE_CONFIGS[configured]) {
-      return PROFILE_CONFIGS[configured]
+      return withDynamicCapabilities(PROFILE_CONFIGS[configured])
     }
-    return PROFILE_CONFIGS.web
+    return withDynamicCapabilities(PROFILE_CONFIGS.desktop)
   }
-  return PROFILE_CONFIGS[normalized] || PROFILE_CONFIGS.web
+  return withDynamicCapabilities(PROFILE_CONFIGS[normalized] || PROFILE_CONFIGS.desktop)
 }
 
 /**
  * Describes the active companion profile stored on socket credentials or config.
  */
 export function describeActiveSessionProfile(sock, creds = null) {
-  const saved = creds?.companionProfile || sock?.authState?.creds?.companionProfile
-  if (saved && PROFILE_CONFIGS[saved]) {
-    return PROFILE_CONFIGS[saved]
+  const rawSaved = creds?.companionProfile || sock?.authState?.creds?.companionProfile
+  const saved = rawSaved ? normalizeDeviceProfile(rawSaved) : null
+  if (saved && saved !== 'auto' && PROFILE_CONFIGS[saved]) {
+    return withDynamicCapabilities(PROFILE_CONFIGS[saved])
   }
   const configured = getConfiguredDeviceProfile()
   if (configured !== 'auto' && PROFILE_CONFIGS[configured]) {
-    return PROFILE_CONFIGS[configured]
+    return withDynamicCapabilities(PROFILE_CONFIGS[configured])
   }
-  return PROFILE_CONFIGS.web
+  return withDynamicCapabilities(PROFILE_CONFIGS.desktop)
 }

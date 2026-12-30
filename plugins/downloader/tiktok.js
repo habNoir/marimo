@@ -10,6 +10,10 @@ import {
   hasAudioStream,
   probeVideoMetadata
 } from '../../utils/myfunction.js'
+import {
+  fetchMediaBatchSafe,
+  sendInteractiveSlideCarousel
+} from '../../utils/mediaDelivery.js'
 
 const TIKTOK_URL_REGEX = /https?:\/\/(?:www\.|m\.|vm\.|vt\.)?tiktok\.com\/[^\s]+/i
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
@@ -219,21 +223,29 @@ const handler = async (m, { conn, args, text, command, usedPrefix }) => {
   let videoHasAudio = false
   let lastSend = null
 
-  // 4. Deliver: send HD visuals first and follow with MP3 audio when available.
+  // 4. Deliver: send ALL HD visuals (using cross-platform Interactive Slide Carousel for slideshows) and follow with MP3 audio.
   if (wantVisual) {
     if (images.length > 0) {
-      const imageBuffers = await Promise.all(images.map((imgUrl) => fetchBuffer(imgUrl, fetchOpts)))
-      for (let i = 0; i < imageBuffers.length; i++) {
-        lastSend = await conn.sendMessage(
-          m.chat,
-          {
-            image: imageBuffers[i],
-            hd: true,
-            ...(i === 0 ? { caption } : {})
-          },
-          { quoted: m }
-        )
+      const fetchedImages = await fetchMediaBatchSafe(
+        images.map((imgUrl, idx) => ({
+          type: 'image',
+          url: imgUrl,
+          title: `TikTok ${author ? `@${author} ` : ''}(${idx + 1}/${images.length})`,
+          caption: `Foto HD - Slide ${idx + 1} dari ${images.length}`,
+          buttonText: 'Buka TikTok',
+          secondaryUrl: imgUrl,
+          secondaryButtonText: 'Gambar Asli'
+        })),
+        fetchOpts
+      )
+      if (fetchedImages.length === 0) {
+        throw new Error('Gagal mengunduh gambar slideshow TikTok.')
       }
+      const slideItems = fetchedImages.map((item) => ({ ...item, url }))
+      lastSend = await sendInteractiveSlideCarousel(conn, m, slideItems, {
+        text: caption,
+        fallbackUrl: url
+      })
     } else if (videoUrl) {
       videoBuffer = await fetchBuffer(videoUrl, fetchOpts)
       const { hasAudio, ...videoMeta } = await probeVideoMetadata(videoBuffer)

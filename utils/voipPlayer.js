@@ -1,6 +1,6 @@
 /**
  * @file utils/voipPlayer.js
- * Group VoIP audio streaming controller and YouTube audio resolver powered by elaina-baileys VoIP.
+ * Group VoIP audio streaming controller and YouTube audio resolver powered by the custom Node VoIP engine.
  */
 
 import fs from 'node:fs'
@@ -8,22 +8,48 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { pipeline } from 'node:stream/promises'
 import { Readable, Transform } from 'node:stream'
-import nodeDatachannel from 'node-datachannel'
 import ffmpegStatic from 'ffmpeg-static'
-import { encodeBinaryNode } from '@rexxhayanasi/elaina-baileys'
-import {
-  createCallManager,
-  createAudioPlayer,
-  createAudioResource,
-  StreamType,
-  AudioPlayerStatus,
-  CallStatus
-} from '@rexxhayanasi/elaina-baileys/voip'
+import logger from './logger.js'
 import store from './store.js'
+import { extractYouTubeVideoId, formatDurationClock, searchYouTube } from './youtubeService.js'
+import { CallStatus, GroupCallManagerV3, forceTerminateGroupCall } from './voip/signalingV3.js'
+import { createLiveOpusFrameStream, createFileOpusFrameStream } from './voip/opusFeeder.js'
+import {
+  bindVoiceChatObserver,
+  getObservedGroupVoiceChat,
+  getObservedGroupVoiceHint,
+  pendingGroupOffers,
+  observedCallIdToGroup,
+  removePendingOnlyById,
+  removeObservedCallById
+} from './voiceChatObserver.js'
+
+export { bindVoiceChatObserver, extractYouTubeVideoId, formatDurationClock, searchYouTube }
+
+let youtubeAudioModPromise = null
+async function getYoutubeAudioMod() {
+  if (!youtubeAudioModPromise) {
+    youtubeAudioModPromise = import('./youtubeAudio.js')
+  }
+  return await youtubeAudioModPromise
+}
+
+let cachedYtDlpCheck = null
+async function hasYtDlpBinary() {
+  if (cachedYtDlpCheck !== null) return cachedYtDlpCheck
+  const bin = process.env.YTDLP_PATH || 'yt-dlp'
+  try {
+    await execFileAsync(bin, ['--version'], { timeout: 2000, maxBuffer: 64 * 1024 })
+    cachedYtDlpCheck = true
+  } catch {
+    cachedYtDlpCheck = false
+  }
+  return cachedYtDlpCheck
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -41,7 +67,6 @@ const DOWNLOAD_TIMEOUT_MS = 120 * 1000
 const TRANSCODE_TIMEOUT_MS = 120 * 1000
 const PLAYER_TIMEOUT_MS = 15 * 1000
 const STALE_FILE_AGE_MS = 6 * 60 * 60 * 1000
-const YT_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/
 
 class ValidationRejectionError extends Error {
   constructor(reason, message, details = {}) {
@@ -52,20 +77,22 @@ class ValidationRejectionError extends Error {
   }
 }
 
+const LOADER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
+
 const INNERTUBE_CLIENTS = [
   {
-    name: 'ANDROID_VR',
-    ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    name: 'IOS',
+    ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
     client: {
-      clientName: 'ANDROID_VR',
-      clientVersion: '1.60.19',
-      deviceMake: 'Oculus',
-      deviceModel: 'Quest 3',
-      androidSdkVersion: 32,
-      osName: 'Android',
-      osVersion: '12L',
-      hl: 'id',
-      gl: 'ID'
+      clientName: 'IOS',
+      clientVersion: '20.10.4',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82',
+      hl: 'en',
+      gl: 'US'
     }
   },
   {
@@ -77,22 +104,8 @@ const INNERTUBE_CLIENTS = [
       androidSdkVersion: 35,
       osName: 'Android',
       osVersion: '15',
-      hl: 'id',
-      gl: 'ID'
-    }
-  },
-  {
-    name: 'IOS',
-    ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-    client: {
-      clientName: 'IOS',
-      clientVersion: '20.10.4',
-      deviceMake: 'Apple',
-      deviceModel: 'iPhone16,2',
-      osName: 'iPhone',
-      osVersion: '18.3.2.22D82',
-      hl: 'id',
-      gl: 'ID'
+      hl: 'en',
+      gl: 'US'
     }
   }
 ]
@@ -106,7 +119,7 @@ const CALL_STATE_LABELS = {
   [CallStatus.Ended]: 'Berakhir'
 }
 
-const IDLE_GRACE_MS = 15 * 1000
+const IDLE_GRACE_MS = Number(process.env.VOIP_IDLE_GRACE_MS || 10 * 60 * 1000)
 
 let callManager = null
 let callManagerInitPromise = null
@@ -114,12 +127,7 @@ let attachedSock = null
 let activeSession = null
 let pendingCallStart = null
 let pendingTeardownPromise = null
-const pendingVoiceChatGroupJids = new Set()
-const pendingOfferPhashByGroup = new Map()
-const pendingGroupOffers = new Map()
-const observedGroupOffers = new Map()
-const observedCallIdToGroup = new Map()
-const observedSocks = new WeakSet()
+const STREAM_WARMUP_TIMEOUT_MS = 20 * 1000
 
 function safeUnlink(filePath) {
   if (!filePath) return
@@ -142,68 +150,6 @@ async function pruneStaleTempFiles() {
       } catch {}
     }
   } catch {}
-}
-
-/**
- * Formats seconds into `mm:ss` or `hh:mm:ss`.
- */
-export function formatDurationClock(totalSeconds) {
-  const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0))
-  const h = Math.floor(sec / 3600)
-  const m = Math.floor((sec % 3600) / 60)
-  const s = sec % 60
-  const pad = (n) => String(n).padStart(2, '0')
-  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`
-}
-
-/**
- * Extracts and validates an 11-character YouTube video ID from common YouTube URLs.
- */
-export function extractYouTubeVideoId(raw) {
-  const text = String(raw || '').trim()
-  if (!text) return null
-
-  const normalized = /^(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)\//i.test(text)
-    ? `https://${text}`
-    : text
-
-  let parsed
-  try {
-    parsed = new URL(normalized)
-  } catch {
-    return null
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return null
-  }
-
-  const host = parsed.hostname.toLowerCase().replace(/^www\./, '')
-  let videoId = ''
-
-  if (host === 'youtu.be') {
-    videoId = parsed.pathname.split('/').filter(Boolean)[0] || ''
-  } else if (
-    host === 'youtube.com' ||
-    host === 'm.youtube.com' ||
-    host === 'music.youtube.com' ||
-    host === 'youtube-nocookie.com'
-  ) {
-    const segments = parsed.pathname.split('/').filter(Boolean)
-    if (parsed.pathname === '/watch') {
-      videoId = parsed.searchParams.get('v') || ''
-    } else if (segments.length >= 2 && ['shorts', 'live', 'embed', 'v'].includes(segments[0])) {
-      videoId = segments[1]
-    }
-  } else {
-    return null
-  }
-
-  if (!YT_VIDEO_ID_RE.test(videoId)) return null
-  return {
-    videoId,
-    canonicalUrl: `https://www.youtube.com/watch?v=${videoId}`
-  }
 }
 
 function pickBestAudioFormat(adaptiveFormats = [], durationSec = 0) {
@@ -249,7 +195,7 @@ async function fetchYouTubeOembedMeta(canonicalUrl) {
 }
 
 async function fetchInnerTubeAudioCandidate(videoId) {
-  let lastReason = 'Audio YouTube tidak tersedia dari InnerTube.'
+  let lastReason = null
 
   for (const profile of INNERTUBE_CLIENTS) {
     try {
@@ -297,12 +243,7 @@ async function fetchInnerTubeAudioCandidate(videoId) {
       }
 
       const format = pickBestAudioFormat(data?.streamingData?.adaptiveFormats, durationSec)
-      if (!format) {
-        lastReason = 'Stream audio langsung tidak ditemukan pada video ini.'
-        continue
-      }
-
-      const declaredBytes = Number(format.contentLength || 0)
+      const declaredBytes = Number(format?.contentLength || 0)
       if (declaredBytes > MAX_AUDIO_BYTES) {
         throw new ValidationRejectionError(
           'size_exceeded',
@@ -313,12 +254,12 @@ async function fetchInnerTubeAudioCandidate(videoId) {
 
       return {
         videoId,
-        title: String(details.title || `YouTube (${videoId})`).trim(),
-        author: String(details.author || 'YouTube').trim(),
+        title: String(details.title || '').trim(),
+        author: String(details.author || '').trim(),
         durationSec,
-        format,
+        format: format || null,
         userAgent: profile.ua,
-        lastReason: null
+        unavailableReason: null
       }
     } catch (err) {
       if (err instanceof ValidationRejectionError) {
@@ -328,7 +269,7 @@ async function fetchInnerTubeAudioCandidate(videoId) {
     }
   }
 
-  return { unavailableReason: lastReason }
+  return { unavailableReason: null, fallbackReason: lastReason }
 }
 
 function isLikelyHtmlOrJsonPayload(chunk) {
@@ -408,42 +349,111 @@ async function downloadAudioStreamToFile(streamUrl, { headers = {}, filePath }) 
   }
 }
 
-async function fetchFallbackAudioCandidates(canonicalUrl) {
-  const candidates = []
-  const endpoints = [
+async function downloadLoaderToFormat(canonicalUrl, format, videoId) {
+  const mime = format === 'm4a' ? 'audio/mp4' : 'audio/mpeg'
+  const res = await fetch(
+    `https://loader.to/ajax/download.php?format=${encodeURIComponent(format)}&url=${encodeURIComponent(canonicalUrl)}`,
     {
-      url: `https://apis.davidcyriltech.my.id/download/ytmp3?url=${encodeURIComponent(canonicalUrl)}`,
-      mimetype: 'audio/mpeg',
-      ext: 'mp3'
-    },
-    {
-      url: `https://apis.davidcyriltech.my.id/download/ytmp4?url=${encodeURIComponent(canonicalUrl)}`,
-      mimetype: 'video/mp4',
-      ext: 'mp4'
+      headers: {
+        'User-Agent': LOADER_USER_AGENT,
+        Referer: 'https://loader.to/'
+      },
+      signal: AbortSignal.timeout(12000)
     }
-  ]
+  )
+  if (!res.ok) return null
+  const initData = await res.json().catch(() => null)
+  const jobId = initData?.id
+  if (!jobId) return null
 
-  for (const ep of endpoints) {
-    try {
-      const res = await fetch(ep.url, {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(25000)
-      })
-      if (!res.ok) continue
-      const data = await res.json()
-      const dlUrl = data?.result?.download_url
-      if (data?.success && typeof dlUrl === 'string' && dlUrl) {
-        candidates.push({
-          url: dlUrl,
-          mimetype: ep.mimetype,
-          ext: ep.ext,
-          title: typeof data?.result?.title === 'string' ? data.result.title.trim() : ''
-        })
-      }
-    } catch {}
+  const title = typeof initData?.info?.title === 'string' ? initData.info.title.trim() : ''
+  const progressUrl =
+    typeof initData?.progress_url === 'string' && /^https?:\/\//i.test(initData.progress_url)
+      ? initData.progress_url
+      : `https://loader.to/ajax/progress.php?id=${encodeURIComponent(jobId)}`
+  let dlUrl = null
+
+  for (let i = 0; i < 12; i++) {
+    await new Promise((r) => setTimeout(r, 1500))
+    const progRes = await fetch(progressUrl, {
+      headers: {
+        'User-Agent': LOADER_USER_AGENT,
+        Referer: 'https://loader.to/'
+      },
+      signal: AbortSignal.timeout(10000)
+    })
+    if (!progRes.ok) continue
+    const progData = await progRes.json().catch(() => null)
+    if (typeof progData?.download_url === 'string' && /^https?:\/\//i.test(progData.download_url)) {
+      dlUrl = progData.download_url
+      break
+    }
+    if ((progData?.success === 1 && !progData?.download_url) || (typeof progData?.progress === 'number' && progData.progress < 0)) {
+      break
+    }
   }
 
-  return candidates
+  if (!dlUrl) return null
+
+  const outPath = path.join(TEMP_DIR, `${videoId}-${Date.now()}.${format}`)
+  const dl = await downloadAudioStreamToFile(dlUrl, {
+    headers: { 'User-Agent': LOADER_USER_AGENT },
+    filePath: outPath
+  })
+  if (dl.ok) {
+    return {
+      filePath: outPath,
+      mimetype: mime,
+      title
+    }
+  }
+  safeUnlink(outPath)
+  return null
+}
+
+async function fetchCobaltAudioCandidate(canonicalUrl) {
+  const cobaltUrl = String(process.env.COBALT_API_URL || '').trim()
+  if (!cobaltUrl) return null
+
+  try {
+    const headers = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'User-Agent': LOADER_USER_AGENT
+    }
+    const apiKey = String(process.env.COBALT_API_KEY || '').trim()
+    if (apiKey) {
+      headers.Authorization = `Api-Key ${apiKey}`
+    }
+
+    const res = await fetch(cobaltUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        url: canonicalUrl,
+        downloadMode: 'audio',
+        audioFormat: 'mp3'
+      }),
+      signal: AbortSignal.timeout(15000)
+    })
+    if (!res.ok) return null
+    const data = await res.json().catch(() => null)
+    if (
+      typeof data?.url === 'string' &&
+      /^https?:\/\//i.test(data.url) &&
+      (data.status === 'redirect' || data.status === 'tunnel' || data.status === 'stream')
+    ) {
+      return {
+        url: data.url,
+        mimetype: 'audio/mpeg',
+        ext: 'mp3',
+        title: typeof data?.filename === 'string' ? data.filename.trim() : ''
+      }
+    }
+  } catch (err) {
+    if (err instanceof ValidationRejectionError) throw err
+  }
+  return null
 }
 
 async function downloadViaYtDlp(canonicalUrl, outputTemplate) {
@@ -452,11 +462,16 @@ async function downloadViaYtDlp(canonicalUrl, outputTemplate) {
     '--no-playlist',
     '--no-warnings',
     '--max-filesize', `${MAX_AUDIO_MB}M`,
-    '-f', 'bestaudio/best',
+    '--js-runtimes', 'node',
+    '--extractor-args', 'youtube:player_client=android,ios,mweb',
+    '-f', 'bestaudio[ext=m4a]/bestaudio/best',
     '-o', outputTemplate
   ]
   if (process.env.YT_COOKIES_PATH && fs.existsSync(process.env.YT_COOKIES_PATH)) {
     args.push('--cookies', process.env.YT_COOKIES_PATH)
+  }
+  if (process.env.YT_PROXY) {
+    args.push('--proxy', process.env.YT_PROXY)
   }
   args.push(canonicalUrl)
 
@@ -529,58 +544,81 @@ async function transcodeAudioToVoipPcm(inputPath, videoId) {
  * Resolves a YouTube link, downloads its audio stream across multiple fallback tiers,
  * and pre-transcodes it into clipped-safe 16 kHz mono PCM for jitter-free VoIP streaming.
  */
-export async function resolveAndDownloadYouTubeAudio(rawUrl) {
+export async function resolveAndDownloadYouTubeAudio(rawUrl, options = {}) {
+  const { skipTranscode = false } = options
   const parsed = extractYouTubeVideoId(rawUrl)
   if (!parsed) {
     throw new ValidationRejectionError('unavailable', 'Tautan YouTube tidak valid atau ID video tidak dikenali.')
   }
 
-  await pruneStaleTempFiles()
+  void pruneStaleTempFiles()
   await fsp.mkdir(TEMP_DIR, { recursive: true })
 
   const oembedPromise = fetchYouTubeOembedMeta(parsed.canonicalUrl)
-  const candidate = await fetchInnerTubeAudioCandidate(parsed.videoId)
 
   let downloadedPath = null
   let downloadedMime = 'audio/mpeg'
-  let title = candidate?.title || ''
-  let author = candidate?.author || ''
-  let knownDurationSec = Number(candidate?.durationSec || 0)
+  let title = ''
+  let author = ''
+  let knownDurationSec = 0
 
-  if (candidate && candidate.format?.url) {
-    const mime = candidate.format.mimeType.split(';')[0].trim()
-    const ext = mime.includes('mp4') ? 'm4a' : mime.includes('webm') ? 'webm' : 'audio'
-    const tier1Path = path.join(TEMP_DIR, `${parsed.videoId}-${Date.now()}.${ext}`)
-    const tier1 = await downloadAudioStreamToFile(candidate.format.url, {
-      headers: { 'User-Agent': candidate.userAgent },
-      filePath: tier1Path
-    })
-    if (tier1.ok) {
-      downloadedPath = tier1Path
-      downloadedMime = mime
-    } else {
-      safeUnlink(tier1Path)
-    }
+  // Tier 1 (Primary): Pure-Node YouTube SABR (UMP) stream with BotGuard WebPO minting.
+  const { downloadYouTubeAudioViaSabr } = await getYoutubeAudioMod()
+  const sabrRes = await downloadYouTubeAudioViaSabr(parsed.videoId, {
+    tempDir: TEMP_DIR,
+    maxDurationSec: MAX_DURATION_SEC,
+    maxBytes: MAX_AUDIO_BYTES,
+    timeoutMs: DOWNLOAD_TIMEOUT_MS
+  })
+
+  if (sabrRes?.rejection === 'live_not_supported') {
+    throw new ValidationRejectionError(
+      'live_not_supported',
+      'Siaran langsung (live stream) YouTube belum didukung untuk pemutaran panggilan.'
+    )
+  }
+  if (sabrRes?.rejection === 'duration_exceeded') {
+    throw new ValidationRejectionError(
+      'duration_exceeded',
+      `Durasi audio (${formatDurationClock(sabrRes.durationSec)}) melebihi batas maksimal ${formatDurationClock(MAX_DURATION_SEC)}.`,
+      { durationSec: sabrRes.durationSec, maxDurationSec: MAX_DURATION_SEC }
+    )
+  }
+  if (sabrRes?.rejection === 'size_exceeded') {
+    throw new ValidationRejectionError(
+      'size_exceeded',
+      `Ukuran stream audio melebihi batas maksimal ${MAX_AUDIO_MB} MB.`,
+      { sizeBytes: sabrRes.sizeBytes || MAX_AUDIO_BYTES, maxBytes: MAX_AUDIO_BYTES }
+    )
   }
 
+  if (sabrRes?.ok && sabrRes.filePath) {
+    downloadedPath = sabrRes.filePath
+    downloadedMime = sabrRes.mimetype || 'audio/webm'
+    title = sabrRes.title || ''
+    author = sabrRes.author || ''
+    knownDurationSec = Number(sabrRes.durationSec || 0)
+  }
+
+  // Tier 2: Optional self-hosted Cobalt instance when COBALT_API_URL is configured.
   if (!downloadedPath) {
-    const fallbacks = await fetchFallbackAudioCandidates(parsed.canonicalUrl)
-    for (const fb of fallbacks) {
-      const fbPath = path.join(TEMP_DIR, `${parsed.videoId}-${Date.now()}.${fb.ext}`)
-      const dl = await downloadAudioStreamToFile(fb.url, {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
+    const cobaltCandidate = await fetchCobaltAudioCandidate(parsed.canonicalUrl)
+    if (cobaltCandidate?.url) {
+      const fbPath = path.join(TEMP_DIR, `${parsed.videoId}-${Date.now()}.${cobaltCandidate.ext}`)
+      const dl = await downloadAudioStreamToFile(cobaltCandidate.url, {
+        headers: { 'User-Agent': LOADER_USER_AGENT },
         filePath: fbPath
       })
       if (dl.ok) {
         downloadedPath = fbPath
-        downloadedMime = fb.mimetype
-        if (!title && fb.title) title = fb.title
-        break
+        downloadedMime = cobaltCandidate.mimetype
+      } else {
+        safeUnlink(fbPath)
       }
-      safeUnlink(fbPath)
     }
   }
 
+  // Tier 3: Host yt-dlp binary fallback (when installed on PATH or YTDLP_PATH).
   if (!downloadedPath) {
     const ytdlpTemplate = path.join(TEMP_DIR, `${parsed.videoId}-${Date.now()}.%(ext)s`)
     const ytdlpPath = await downloadViaYtDlp(parsed.canonicalUrl, ytdlpTemplate)
@@ -590,38 +628,80 @@ export async function resolveAndDownloadYouTubeAudio(rawUrl) {
     }
   }
 
+  // Tier 4: Capped loader.to fallback & legacy InnerTube direct URL fallback.
+  if (!downloadedPath) {
+    for (const fmt of ['m4a', 'mp3']) {
+      try {
+        const loaderRes = await downloadLoaderToFormat(parsed.canonicalUrl, fmt, parsed.videoId)
+        if (loaderRes?.filePath) {
+          downloadedPath = loaderRes.filePath
+          downloadedMime = loaderRes.mimetype
+          if (!title && loaderRes.title) title = loaderRes.title
+          break
+        }
+      } catch (err) {
+        if (err instanceof ValidationRejectionError) throw err
+      }
+    }
+  }
+
+  if (!downloadedPath) {
+    const innerTube = await fetchInnerTubeAudioCandidate(parsed.videoId)
+    if (!title && innerTube?.title) title = innerTube.title
+    if (!author && innerTube?.author) author = innerTube.author
+    if (!knownDurationSec && innerTube?.durationSec) knownDurationSec = Number(innerTube.durationSec)
+
+    if (innerTube?.format?.url) {
+      const mime = innerTube.format.mimeType.split(';')[0].trim()
+      const ext = mime.includes('mp4') ? 'm4a' : mime.includes('webm') ? 'webm' : 'audio'
+      const directPath = path.join(TEMP_DIR, `${parsed.videoId}-${Date.now()}.${ext}`)
+      const direct = await downloadAudioStreamToFile(innerTube.format.url, {
+        headers: { 'User-Agent': innerTube.userAgent },
+        filePath: directPath
+      })
+      if (direct.ok) {
+        downloadedPath = directPath
+        downloadedMime = mime
+      } else {
+        safeUnlink(directPath)
+      }
+    }
+  }
+
   if (!downloadedPath) {
     throw new ValidationRejectionError(
       'unavailable',
-      candidate?.unavailableReason || 'Audio YouTube tidak dapat diunduh dari seluruh sumber yang tersedia saat ini.'
+      'Audio YouTube tidak dapat diunduh dari seluruh sumber saat ini. Coba beberapa saat lagi atau pastikan video bersifat publik.'
     )
   }
 
-  const oembed = await oembedPromise
+  const oembed = (!title || !author) ? await oembedPromise : null
   if (!title) title = oembed?.title || `YouTube (${parsed.videoId})`
   if (!author) author = oembed?.author || 'YouTube'
 
-  const transcoded = await transcodeAudioToVoipPcm(downloadedPath, parsed.videoId)
-  if (transcoded) {
-    safeUnlink(downloadedPath)
-    if (transcoded.durationSec > MAX_DURATION_SEC) {
-      safeUnlink(transcoded.pcmPath)
-      throw new ValidationRejectionError(
-        'duration_exceeded',
-        `Durasi audio (${formatDurationClock(transcoded.durationSec)}) melebihi batas maksimal ${formatDurationClock(MAX_DURATION_SEC)}.`,
-        { durationSec: transcoded.durationSec, maxDurationSec: MAX_DURATION_SEC }
-      )
-    }
-    return {
-      videoId: parsed.videoId,
-      url: parsed.canonicalUrl,
-      title,
-      author,
-      durationSec: knownDurationSec || transcoded.durationSec,
-      mimetype: 'audio/pcm',
-      sizeBytes: transcoded.sizeBytes,
-      filePath: transcoded.pcmPath,
-      rawType: true
+  if (!skipTranscode) {
+    const transcoded = await transcodeAudioToVoipPcm(downloadedPath, parsed.videoId)
+    if (transcoded) {
+      safeUnlink(downloadedPath)
+      if (transcoded.durationSec > MAX_DURATION_SEC) {
+        safeUnlink(transcoded.pcmPath)
+        throw new ValidationRejectionError(
+          'duration_exceeded',
+          `Durasi audio (${formatDurationClock(transcoded.durationSec)}) melebihi batas maksimal ${formatDurationClock(MAX_DURATION_SEC)}.`,
+          { durationSec: transcoded.durationSec, maxDurationSec: MAX_DURATION_SEC }
+        )
+      }
+      return {
+        videoId: parsed.videoId,
+        url: parsed.canonicalUrl,
+        title,
+        author,
+        durationSec: knownDurationSec || transcoded.durationSec,
+        mimetype: 'audio/pcm',
+        sizeBytes: transcoded.sizeBytes,
+        filePath: transcoded.pcmPath,
+        rawType: true
+      }
     }
   }
 
@@ -654,19 +734,29 @@ function cleanupSessionFiles(session) {
   session.fileMap.clear()
 }
 
+function stopActiveTrackResources(session) {
+  if (!session) return
+  try {
+    session.call?.detachOpusStream?.()
+  } catch {}
+  const cleanup = session.activeTrackCleanup
+  session.activeTrackCleanup = null
+  if (typeof cleanup === 'function') {
+    try {
+      cleanup()
+    } catch {}
+  }
+}
+
 function teardownActiveSession(reason = 'cleanup') {
   if (!activeSession) return
   const session = activeSession
+  session.explicitStop = true
   activeSession = null
   clearSessionIdleTimer(session)
   session.replacingTrack = true
-  try {
-    session.player?.stop?.()
-  } catch {}
-  try {
-    session.subscription?.unsubscribe?.()
-  } catch {}
-  const hangupPromise = Promise.resolve(session.call?.hangup?.()).catch(() => {})
+  stopActiveTrackResources(session)
+  const hangupPromise = Promise.resolve(session.call?.hangup?.(reason)).catch(() => {})
   pendingTeardownPromise = Promise.race([
     hangupPromise,
     new Promise((resolve) => {
@@ -682,295 +772,23 @@ function teardownActiveSession(reason = 'cleanup') {
 function reconcileActiveSession() {
   if (!activeSession) return null
   if (activeSession.call?.status === CallStatus.Ended) {
+    if (activeSession.rejoinInProgress) {
+      return activeSession
+    }
     const stale = activeSession
     activeSession = null
     clearSessionIdleTimer(stale)
     stale.replacingTrack = true
-    try {
-      stale.player?.stop?.()
-    } catch {}
-    try {
-      stale.subscription?.unsubscribe?.()
-    } catch {}
+    stopActiveTrackResources(stale)
     cleanupSessionFiles(stale)
     return null
   }
   return activeSession
 }
 
-function removePendingOnlyById(callId) {
-  if (!callId) return
-  const groupJid = observedCallIdToGroup.get(callId)
-  if (!groupJid) return
-  const pending = pendingGroupOffers.get(groupJid)
-  if (pending && (pending.callId === callId || pending.id === callId)) {
-    pendingGroupOffers.delete(groupJid)
-  }
-}
-
-function removeObservedCallById(callId) {
-  if (!callId) return
-  const groupJid = observedCallIdToGroup.get(callId)
-  if (!groupJid) return
-  observedCallIdToGroup.delete(callId)
-  const observed = observedGroupOffers.get(groupJid)
-  if (observed?.callId === callId) {
-    observedGroupOffers.delete(groupJid)
-  }
-  const pending = pendingGroupOffers.get(groupJid)
-  if (pending && (pending.callId === callId || pending.id === callId)) {
-    pendingGroupOffers.delete(groupJid)
-  }
-}
-
-function extractOfferGroupJid(node, child) {
-  const direct = child?.attrs?.['group-jid']
-  if (direct && String(direct).endsWith('@g.us')) return String(direct)
-  if (Array.isArray(child?.content)) {
-    const groupInfo = child.content.find((c) => c && typeof c === 'object' && c.tag === 'group_info')
-    const nested = groupInfo?.attrs?.['group-jid']
-    if (nested && String(nested).endsWith('@g.us')) return String(nested)
-  }
-  const from = node?.attrs?.from
-  if (from && String(from).endsWith('@g.us')) return String(from)
-  return ''
-}
-
-function pruneExpiredObservedOffers() {
-  const now = Date.now()
-  for (const [groupJid, entry] of observedGroupOffers.entries()) {
-    if (!entry || now - Number(entry.observedAt || 0) > STALE_FILE_AGE_MS) {
-      observedGroupOffers.delete(groupJid)
-      if (entry?.callId) observedCallIdToGroup.delete(entry.callId)
-    }
-  }
-}
-
-function recordIncomingOfferNode(node) {
-  if (node?.tag !== 'call' || !Array.isArray(node.content)) return
-  pruneExpiredObservedOffers()
-  for (const child of node.content) {
-    if (!child || typeof child !== 'object') continue
-    const callId = child.attrs?.['call-id']
-    if (child.tag === 'offer') {
-      const groupJid = extractOfferGroupJid(node, child)
-      if (!groupJid || !callId) continue
-      const prev = observedGroupOffers.get(groupJid)
-      if (prev?.callId && prev.callId !== callId) {
-        observedCallIdToGroup.delete(prev.callId)
-      }
-      observedGroupOffers.set(groupJid, {
-        groupJid,
-        callId,
-        creator: child.attrs?.['call-creator'] || node.attrs?.from || '',
-        node,
-        observedAt: Date.now()
-      })
-      observedCallIdToGroup.set(callId, groupJid)
-      continue
-    }
-    if (child.tag === 'terminate') {
-      const reason = String(child.attrs?.reason || '').toLowerCase()
-      if (reason === 'group_call_ended' || reason === 'ended_by_creator') {
-        removeObservedCallById(callId)
-      } else {
-        removePendingOnlyById(callId)
-      }
-    } else if (child.tag === 'reject' && !child.attrs?.reason) {
-      removePendingOnlyById(callId)
-    }
-  }
-}
-
-/**
- * Passively tracks incoming group Voice Chat offers on the socket so `!playcall` can join
- * existing Voice Chats opened before `CallManager` was initialized.
- */
-export function bindVoiceChatObserver(sock) {
-  if (!sock?.ws?.on || observedSocks.has(sock)) return
-  observedSocks.add(sock)
-
-  const onCallNode = (node) => {
-    recordIncomingOfferNode(node)
-  }
-  sock.ws.on('CB:call', onCallNode)
-  sock.registerSocketEndHandler?.(() => {
-    observedGroupOffers.clear()
-    observedCallIdToGroup.clear()
-    pendingGroupOffers.clear()
-  })
-}
-
-/**
- * Converts outgoing group call `<offer>` stanzas into WhatsApp Group Voice Chat ("Berbincang Grup")
- * by adding `lightweight="1"` and `<silence reason="lightweight"/>` when initiated for a tracked group.
- */
-export function applyVoiceChatOfferTransform(
-  node,
-  trackedGroupJids = pendingVoiceChatGroupJids,
-  phashMap = pendingOfferPhashByGroup
-) {
-  if (node?.tag !== 'call' || !Array.isArray(node.content)) return node
-  let transformed = false
-  const nextContent = node.content.map((child) => {
-    if (child?.tag !== 'offer') return child
-    const groupJid = child.attrs?.['group-jid']
-    if (!groupJid || (trackedGroupJids && !trackedGroupJids.has(groupJid))) return child
-
-    transformed = true
-    const attrs = { ...child.attrs, lightweight: '1' }
-    const phash = phashMap?.get?.(groupJid)
-    if (phash && !attrs.phash) {
-      attrs.phash = phash
-    }
-    const inner = Array.isArray(child.content) ? [...child.content] : []
-    if (!inner.some((entry) => entry?.tag === 'silence')) {
-      const silenceNode = { tag: 'silence', attrs: { reason: 'lightweight' } }
-      const insertIdx = inner.findIndex((entry) => entry?.tag === 'net' || entry?.tag === 'group_info')
-      if (insertIdx >= 0) inner.splice(insertIdx, 0, silenceNode)
-      else inner.push(silenceNode)
-    }
-    return { ...child, attrs, content: inner }
-  })
-
-  return transformed ? { ...node, content: nextContent } : node
-}
-
-function normalizeRelayTe2Node(relayNode) {
-  const hasUdpTe2 = relayNode.content.some(
-    (entry) => entry?.tag === 'te2' && (entry.attrs?.protocol == null || String(entry.attrs.protocol) === '0')
-  )
-  let relayChanged = false
-  const nextRelayContent = []
-
-  for (const entry of relayNode.content) {
-    if (entry?.tag !== 'te2') {
-      nextRelayContent.push(entry)
-      continue
-    }
-    const proto = entry.attrs?.protocol
-    if (hasUdpTe2 && proto != null && String(proto) !== '0') {
-      relayChanged = true
-      continue
-    }
-    const resolvedTokenId = entry.attrs?.token_id ?? entry.attrs?.xtoken_id ?? '0'
-    const resolvedAuthTokenId = entry.attrs?.auth_token_id ?? resolvedTokenId
-    if (entry.attrs?.token_id == null || entry.attrs?.auth_token_id == null) {
-      relayChanged = true
-      nextRelayContent.push({
-        ...entry,
-        attrs: {
-          ...(entry.attrs || {}),
-          token_id: String(resolvedTokenId),
-          auth_token_id: String(resolvedAuthTokenId)
-        }
-      })
-    } else {
-      nextRelayContent.push(entry)
-    }
-  }
-
-  return relayChanged ? { ...relayNode, content: nextRelayContent } : relayNode
-}
-
-function normalizeGroupInfoNode(groupNode) {
-  const groupAttrs = { ...(groupNode.attrs || {}) }
-  let groupChanged = false
-  if (groupAttrs['transaction-id'] == null) {
-    groupAttrs['transaction-id'] = '1'
-    groupChanged = true
-  }
-  if (groupAttrs['connected-limit'] == null) {
-    groupAttrs['connected-limit'] = '32'
-    groupChanged = true
-  }
-  return groupChanged ? { ...groupNode, attrs: groupAttrs } : groupNode
-}
-
-/**
- * Recursively normalizes WhatsApp Voice Chat `<ack>` and `<call>` (e.g. `<group_update>`)
- * stanzas so `baileys-voip` deserializes `<relay>` and `<group_info>` without failing on
- * omitted attributes:
- * - Drops TCP `<te2 protocol="1">` entries when UDP `<te2>` entries exist (`node-datachannel` uses UDP).
- * - Fills omitted `token_id` (falling back to `xtoken_id ?? '0'`) and `auth_token_id` on `<te2>`.
- * - Preserves fallback `transaction-id` / `connected-limit` defaults on `<group_info>` if missing.
- */
-export function normalizeVoiceChatGroupAck(node) {
-  if (!node || typeof node !== 'object') return node
-  let current = node
-
-  if (current.tag === 'relay' && Array.isArray(current.content)) {
-    current = normalizeRelayTe2Node(current)
-  } else if (current.tag === 'group_info') {
-    current = normalizeGroupInfoNode(current)
-  }
-
-  if (!Array.isArray(current.content)) return current
-  let childChanged = false
-  const nextContent = current.content.map((child) => {
-    const nextChild = normalizeVoiceChatGroupAck(child)
-    if (nextChild !== child) childChanged = true
-    return nextChild
-  })
-
-  return childChanged ? { ...current, content: nextContent } : current
-}
-
-function createVoiceChatWsProxy(ws) {
-  const wrapperMap = new WeakMap()
-
-  const wrapListener = (event, fn) => {
-    if (typeof fn !== 'function' || typeof event !== 'string' || !event.startsWith('TAG:')) {
-      return fn
-    }
-    const reqId = event.slice(4)
-    const existing = wrapperMap.get(fn)
-    if (existing) return existing
-
-    const wrapped = (node, ...rest) => {
-      if (node && (node.tag === 'ack' || node.tag === 'receipt' || node.tag === 'iq')) {
-        if (node.attrs?.class === 'call') {
-          return fn(normalizeVoiceChatGroupAck(node), ...rest)
-        }
-      }
-      return fn(node, ...rest)
-    }
-    wrapperMap.set(fn, wrapped)
-    return wrapped
-  }
-
-  return new Proxy(ws, {
-    get(target, prop, receiver) {
-      if (prop === 'on' || prop === 'addListener' || prop === 'once' || prop === 'prependListener' || prop === 'prependOnceListener') {
-        return (event, fn) => target[prop](event, wrapListener(event, fn))
-      }
-      if (prop === 'off' || prop === 'removeListener') {
-        return (event, fn) => {
-          const mapped = typeof fn === 'function' ? wrapperMap.get(fn) || fn : fn
-          if (typeof fn === 'function') wrapperMap.delete(fn)
-          return target[prop](event, mapped)
-        }
-      }
-      const value = Reflect.get(target, prop, receiver)
-      return typeof value === 'function' ? value.bind(target) : value
-    }
-  })
-}
-
-function createVoiceChatLoggerAdapter() {
-  const adapter = {
-    level: 'silent',
-    child: () => adapter,
-    trace: () => {},
-    debug: () => {},
-    info: () => {},
-    warn: () => {},
-    error: () => {}
-  }
-  return adapter
-}
-
-const SESSION_OP_TIMEOUT_MS = 8000
+const SESSION_OP_TIMEOUT_MS = 4500
+const SESSION_SINGLE_TIMEOUT_MS = 3000
+const inFlightSessionAsserts = new Map()
 
 function withTimeout(promise, ms, label = 'operation') {
   return Promise.race([
@@ -982,19 +800,87 @@ function withTimeout(promise, ms, label = 'operation') {
   ])
 }
 
+async function resolveMissingLidMappings(sock, jids = []) {
+  const lidMapping = sock?.signalRepository?.lidMapping
+  if (typeof lidMapping?.getLIDForPN !== 'function' || typeof sock?.getUSyncDevices !== 'function') return
+
+  const pnJids = [...new Set((jids || []).filter((j) => String(j).endsWith('@s.whatsapp.net')))]
+  if (pnJids.length === 0) return
+
+  const unresolved = []
+  for (const pn of pnJids) {
+    const bare = pn.replace(/:\d+@/, '@')
+    const mapped = await lidMapping.getLIDForPN(bare).catch(() => null)
+    if (!mapped) unresolved.push(bare)
+  }
+  if (unresolved.length > 0) {
+    await getUSyncDevicesResilient(sock, unresolved, true, false).catch(() => {})
+  }
+}
+
 async function assertSessionsResilient(sock, jids, force = false) {
   if (typeof sock?.assertSessions !== 'function') return false
   const unique = [...new Set((jids || []).filter(Boolean))]
   if (unique.length === 0) return false
 
-  try {
-    return await withTimeout(sock.assertSessions(unique, force), SESSION_OP_TIMEOUT_MS, 'assertSessions')
-  } catch {
-    const results = await Promise.allSettled(
-      unique.map((jid) => withTimeout(sock.assertSessions([jid], force), SESSION_OP_TIMEOUT_MS, 'assertSession'))
+  let candidates = unique
+  if (!force && typeof sock?.signalRepository?.validateSession === 'function') {
+    const checks = await Promise.all(
+      unique.map(async (jid) => {
+        try {
+          const v = await sock.signalRepository.validateSession(jid)
+          return v?.exists ? null : jid
+        } catch {
+          return jid
+        }
+      })
     )
-    return results.some((r) => r.status === 'fulfilled' && r.value)
+    candidates = checks.filter(Boolean)
+    if (candidates.length === 0) return false
   }
+
+  const keyPrefix = force ? '1:' : '0:'
+  const waitPromises = []
+  const toQuery = []
+  for (const jid of candidates) {
+    const k = `${keyPrefix}${jid}`
+    const existing = inFlightSessionAsserts.get(k)
+    if (existing) {
+      waitPromises.push(existing)
+    } else {
+      toQuery.push(jid)
+    }
+  }
+
+  let batchPromise = null
+  if (toQuery.length > 0) {
+    batchPromise = (async () => {
+      await resolveMissingLidMappings(sock, toQuery).catch(() => {})
+      try {
+        return await withTimeout(sock.assertSessions(toQuery, force), SESSION_OP_TIMEOUT_MS, 'assertSessions')
+      } catch {
+        if (toQuery.length === 1) return false
+        const results = await Promise.allSettled(
+          toQuery.map((jid) => withTimeout(sock.assertSessions([jid], force), SESSION_SINGLE_TIMEOUT_MS, 'assertSession'))
+        )
+        return results.some((r) => r.status === 'fulfilled' && r.value)
+      }
+    })().finally(() => {
+      for (const jid of toQuery) {
+        if (inFlightSessionAsserts.get(`${keyPrefix}${jid}`) === batchPromise) {
+          inFlightSessionAsserts.delete(`${keyPrefix}${jid}`)
+        }
+      }
+    })
+
+    for (const jid of toQuery) {
+      inFlightSessionAsserts.set(`${keyPrefix}${jid}`, batchPromise)
+    }
+    waitPromises.push(batchPromise)
+  }
+
+  const settled = await Promise.allSettled(waitPromises)
+  return settled.some((r) => r.status === 'fulfilled' && Boolean(r.value))
 }
 
 async function getUSyncDevicesResilient(sock, jids, useCache = true, ignoreZeroDevices = false) {
@@ -1011,7 +897,7 @@ async function getUSyncDevicesResilient(sock, jids, useCache = true, ignoreZeroD
     return Array.isArray(res) ? res : []
   } catch {
     const settled = await Promise.allSettled(
-      unique.map((jid) => withTimeout(sock.getUSyncDevices([jid], useCache, ignoreZeroDevices), 5000, 'getUSyncDevice'))
+      unique.map((jid) => withTimeout(sock.getUSyncDevices([jid], useCache, ignoreZeroDevices), SESSION_SINGLE_TIMEOUT_MS, 'getUSyncDevice'))
     )
     const collected = []
     for (const item of settled) {
@@ -1023,242 +909,65 @@ async function getUSyncDevicesResilient(sock, jids, useCache = true, ignoreZeroD
   }
 }
 
-function warmGroupCallSessions(sock, rawJids = []) {
+function warmGroupCallSessions(sock, rawJids = [], session = null) {
   const toBare = (jid) => String(jid || '').trim().replace(/:\d+@/, '@')
-  const targets = [...new Set((rawJids || []).map(toBare).filter((j) => j.endsWith('@lid') || j.endsWith('@s.whatsapp.net')))]
+  const ownBareSet = new Set(
+    [sock?.user?.id, sock?.user?.lid, sock?.authState?.creds?.me?.id, sock?.authState?.creds?.me?.lid]
+      .map(toBare)
+      .filter(Boolean)
+  )
+  const warmed = session?.warmedJids instanceof Set ? session.warmedJids : null
+  const targets = [...new Set(
+    (rawJids || [])
+      .map(toBare)
+      .filter((j) => (j.endsWith('@lid') || j.endsWith('@s.whatsapp.net')) && !ownBareSet.has(j) && (!warmed || !warmed.has(j)))
+  )]
   if (!sock || targets.length === 0) return
 
-  const chunkSize = 10
+  if (session) {
+    if (session.warmingInProgress) return
+    session.warmingInProgress = true
+  }
+
+  // Throttle peer session warming tightly so joining calls never blast redundant USync/prekey IQs.
+  const chunkSize = 4
+  const maxPerPass = 16
   void (async () => {
-    for (let i = 0; i < targets.length && i < 30; i += chunkSize) {
-      const slice = targets.slice(i, i + chunkSize)
-      const devices = await getUSyncDevicesResilient(sock, slice, true, false).catch(() => [])
-      const deviceJids = devices.map((d) => d?.jid).filter(Boolean)
-      const toAssert = deviceJids.length > 0 ? deviceJids : slice
-      await assertSessionsResilient(sock, toAssert, false).catch(() => {})
+    try {
+      for (let i = 0; i < targets.length && i < maxPerPass; i += chunkSize) {
+        if (session && (activeSession !== session || session.call?.status === CallStatus.Ended)) break
+        const slice = targets.slice(i, i + chunkSize)
+        if (warmed) {
+          for (const j of slice) warmed.add(j)
+        }
+        let uncachedSlice = slice
+        if (typeof sock?.signalRepository?.validateSession === 'function') {
+          const checked = await Promise.all(
+            slice.map(async (jid) => {
+              const primaryDev = jid.includes('@') ? jid.replace('@', ':0@') : jid
+              const okBare = await sock.signalRepository.validateSession(jid).catch(() => null)
+              const okZero = okBare?.exists ? okBare : await sock.signalRepository.validateSession(primaryDev).catch(() => null)
+              return okZero?.exists ? null : jid
+            })
+          )
+          uncachedSlice = checked.filter(Boolean)
+        }
+        if (uncachedSlice.length === 0) continue
+
+        const devices = await getUSyncDevicesResilient(sock, uncachedSlice, true, false).catch(() => [])
+        const deviceJids = devices.map((d) => d?.jid).filter(Boolean)
+        const toAssert = deviceJids.length > 0 ? deviceJids : uncachedSlice
+        await assertSessionsResilient(sock, toAssert, false).catch(() => {})
+        if (i + chunkSize < targets.length && i + chunkSize < maxPerPass) {
+          await new Promise((r) => setTimeout(r, 250))
+        }
+      }
+    } finally {
+      if (session) {
+        session.warmingInProgress = false
+      }
     }
   })()
-}
-
-function createVoiceChatSignalRepositoryProxy(signalRepository, sock) {
-  if (!signalRepository || typeof signalRepository !== 'object') return signalRepository
-  const toNodeBuffer = (value) => {
-    if (!value || Buffer.isBuffer(value)) return value
-    if (ArrayBuffer.isView(value)) {
-      return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
-    }
-    return Buffer.from(value)
-  }
-
-  return new Proxy(signalRepository, {
-    get(target, prop, receiver) {
-      if (prop === 'decryptMessage' && typeof target.decryptMessage === 'function') {
-        return async (args) => {
-          if (args && args.ciphertext != null && !Buffer.isBuffer(args.ciphertext)) {
-            return await target.decryptMessage({ ...args, ciphertext: toNodeBuffer(args.ciphertext) })
-          }
-          return await target.decryptMessage(args)
-        }
-      }
-      if (prop === 'encryptMessage' && typeof target.encryptMessage === 'function') {
-        return async (args) => {
-          const normalizedArgs = args && args.data != null && !Buffer.isBuffer(args.data)
-            ? { ...args, data: toNodeBuffer(args.data) }
-            : args
-          try {
-            return await target.encryptMessage(normalizedArgs)
-          } catch (err) {
-            if (normalizedArgs?.jid && typeof sock?.assertSessions === 'function') {
-              await assertSessionsResilient(sock, [normalizedArgs.jid], true).catch(() => {})
-              return await target.encryptMessage(normalizedArgs)
-            }
-            throw err
-          }
-        }
-      }
-      const value = Reflect.get(target, prop, receiver)
-      return typeof value === 'function' ? value.bind(target) : value
-    }
-  })
-}
-
-function createVoiceChatSocketProxy(sock) {
-  const wsProxy = createVoiceChatWsProxy(sock.ws)
-  const signalProxy = createVoiceChatSignalRepositoryProxy(sock.signalRepository, sock)
-  const wasmLogger = createVoiceChatLoggerAdapter()
-  return new Proxy(sock, {
-    get(target, prop, receiver) {
-      if (prop === 'ws') {
-        return wsProxy
-      }
-      if (prop === 'signalRepository') {
-        return signalProxy
-      }
-      if (prop === 'logger') {
-        return wasmLogger
-      }
-      if (prop === 'assertSessions' && typeof target.assertSessions === 'function') {
-        return async (jids, force) => await assertSessionsResilient(target, jids, force)
-      }
-      if (prop === 'getUSyncDevices' && typeof target.getUSyncDevices === 'function') {
-        return async (jids, useCache, ignoreZeroDevices) =>
-          await getUSyncDevicesResilient(target, jids, useCache, ignoreZeroDevices)
-      }
-      if (prop === 'onUnexpectedError') {
-        return (err, ctx) => {
-          if (typeof target.onUnexpectedError === 'function') {
-            return target.onUnexpectedError(err, ctx)
-          }
-        }
-      }
-      if (prop === 'setCallStanzaHandler' && typeof target.setCallStanzaHandler === 'function') {
-        return (handler) => {
-          if (typeof handler !== 'function') {
-            return target.setCallStanzaHandler(handler)
-          }
-          return target.setCallStanzaHandler(async (node) => await handler(normalizeVoiceChatGroupAck(node)))
-        }
-      }
-      if (prop === 'sendNode') {
-        return async (node) => await target.sendNode(applyVoiceChatOfferTransform(node))
-      }
-      const value = Reflect.get(target, prop, receiver)
-      return typeof value === 'function' ? value.bind(target) : value
-    }
-  })
-}
-
-const RELAY_FINGERPRINT =
-  'F9:CA:0C:98:A3:CC:71:D6:42:CE:5A:E2:53:D2:15:20:D3:1B:BA:D8:57:A4:F0:AF:BE:0B:FB:F3:6B:0C:A0:68'
-const RELAY_SHED_ALL_BYTES = 24_000
-const FAUX_WEB_RELAY_PORT = 3478
-const TRUE_WEB_RELAY_PORT = 3480
-
-function getRelayCandidatePorts(ip, port) {
-  if (port === FAUX_WEB_RELAY_PORT && ip !== '157.240.24.133') {
-    return [TRUE_WEB_RELAY_PORT, FAUX_WEB_RELAY_PORT]
-  }
-  return [port]
-}
-
-export function buildRelayAnswerSdp(offer, { ip, port, iceUfrag, icePwd }) {
-  if (!/^[\da-f:.]+$/i.test(ip) || !Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`Invalid relay address: ${ip}:${port}`)
-  }
-  if (!/^\S+$/.test(iceUfrag) || !/^\S+$/.test(icePwd)) {
-    throw new Error('Invalid relay ICE credentials')
-  }
-  const candidateLines = getRelayCandidatePorts(ip, port).map((candidatePort, index) => {
-    const priority = 2122262783 - index * 65536
-    return `a=candidate:${index + 2} 1 udp ${priority} ${ip} ${candidatePort} typ host generation 0 network-cost 5`
-  })
-  return offer
-    .trimEnd()
-    .split(/\r?\n/)
-    .filter((line) => !/^a=(?:candidate:|end-of-candidates$|ice-options:)/.test(line))
-    .map((line) => {
-      if (line === 'a=setup:actpass') return 'a=setup:passive'
-      if (line.startsWith('a=ice-ufrag:')) return `a=ice-ufrag:${iceUfrag}`
-      if (line.startsWith('a=ice-pwd:')) return `a=ice-pwd:${icePwd}`
-      if (line.startsWith('a=fingerprint:')) return `a=fingerprint:sha-256 ${RELAY_FINGERPRINT}`
-      if (line.startsWith('a=max-message-size:')) return 'a=max-message-size:1500'
-      return line
-    })
-    .concat(...candidateLines, 'a=end-of-candidates', '')
-    .join('\r\n')
-}
-
-function createVoiceChatRelayDialer(timeoutMs = 18_000) {
-  return (endpoint, events) => {
-    return new Promise((resolve, reject) => {
-      let closed = false
-      let opened = false
-      let peer = null
-
-      const finish = (reason) => {
-        if (closed) return
-        closed = true
-        clearTimeout(timer)
-        if (!opened) {
-          reject(new Error(reason ?? 'Relay channel closed before opening'))
-        }
-        try {
-          peer?.close?.()
-        } finally {
-          events.onClose(reason)
-        }
-      }
-
-      const timer = setTimeout(() => finish('Timed out opening the relay channel'), timeoutMs)
-      timer.unref?.()
-
-      try {
-        const pc = new nodeDatachannel.PeerConnection('baileys-voip-relay', {
-          iceServers: [],
-          disableAutoNegotiation: true
-        })
-        peer = pc
-
-        pc.onStateChange((state) => {
-          if (state === 'failed') finish('Relay peer connection failed')
-          if (state === 'closed') finish()
-        })
-
-        pc.onIceStateChange((state) => {
-          if (state === 'failed') finish('Relay ICE connection failed')
-        })
-
-        const channel = pc.createDataChannel('pre-negotiated', {
-          negotiated: true,
-          id: 0,
-          maxRetransmits: 0,
-          unordered: true
-        })
-
-        channel.onOpen(() => {
-          if (closed || opened) return
-          opened = true
-          clearTimeout(timer)
-          resolve({
-            send(packet) {
-              if (closed || !channel.isOpen()) return
-              if (channel.bufferedAmount() > RELAY_SHED_ALL_BYTES) return
-              const buf = Buffer.from(packet.buffer, packet.byteOffset, packet.byteLength)
-              try {
-                channel.sendMessageBinary(buf)
-              } catch (err) {
-                if (channel.isOpen()) throw err
-              }
-            },
-            close: () => finish(),
-            bufferedAmount: () => (closed || !channel.isOpen() ? 0 : channel.bufferedAmount())
-          })
-        })
-
-        channel.onClosed(() => finish())
-        channel.onError((err) => finish(`Relay data channel failed: ${err || 'unknown'}`))
-        channel.onMessage((message) => {
-          if (!closed && typeof message !== 'string') {
-            events.onPacket(message instanceof ArrayBuffer ? new Uint8Array(message) : message)
-          }
-        })
-
-        pc.onLocalDescription((sdp) => {
-          if (closed) return
-          try {
-            const answerSdp = buildRelayAnswerSdp(sdp, endpoint)
-            pc.setRemoteDescription(answerSdp, 'answer')
-          } catch (err) {
-            finish(`Could not negotiate the relay connection: ${err?.message || err}`)
-          }
-        })
-
-        pc.setLocalDescription('offer')
-      } catch (err) {
-        finish(`Could not negotiate the relay connection: ${err?.message || err}`)
-      }
-    })
-  }
 }
 
 function isValidGroupCallTargetJid(jid) {
@@ -1287,17 +996,62 @@ async function resolveGroupVoiceChatPhash(sock, groupJid, resolvedMeta) {
     } catch {}
   }
 
-  const participants = (resolvedMeta?.participants || [])
-    .map((p) => {
-      const candidate = p?.lid || p?.id || p?.jid || p?.phoneNumber
-      return candidate ? String(candidate).trim().replace(/:\d+@/, '@') : ''
-    })
-    .filter((j) => isValidGroupCallTargetJid(j))
-  if (participants.length === 0) return null
+  const rawParticipants = Array.isArray(resolvedMeta?.participants) ? resolvedMeta.participants : []
+  if (rawParticipants.length === 0) return null
 
-  const unique = [...new Set(participants)].sort()
-  const digest = createHash('sha256').update(unique.join('')).digest('base64')
-  return '2:' + digest.slice(0, 6)
+  const addressingMode = String(resolvedMeta?.addressingMode || '').toLowerCase()
+  const useLid =
+    addressingMode === 'lid' ||
+    (addressingMode !== 'pn' &&
+      rawParticipants.some((p) => String(p?.lid || p?.id || '').endsWith('@lid')))
+
+  const jidSet = new Set()
+  const addNormalized = (raw) => {
+    if (!raw) return
+    const bare = String(raw).trim().replace(/:\d+@/, '@')
+    if (useLid ? bare.endsWith('@lid') : bare.endsWith('@s.whatsapp.net')) {
+      jidSet.add(bare)
+    }
+  }
+
+  const lidMapping = sock?.signalRepository?.lidMapping
+  for (const p of rawParticipants) {
+    const id = String(p?.id || '').trim().replace(/:\d+@/, '@')
+    const lid = String(p?.lid || '').trim().replace(/:\d+@/, '@')
+    const pn = String(p?.phoneNumber || '').trim().replace(/:\d+@/, '@')
+    if (useLid) {
+      if (lid.endsWith('@lid')) addNormalized(lid)
+      else if (id.endsWith('@lid')) addNormalized(id)
+      else if (lidMapping?.getLIDForPN) {
+        const candidatePn = pn.endsWith('@s.whatsapp.net') ? pn : id.endsWith('@s.whatsapp.net') ? id : ''
+        if (candidatePn) {
+          const mapped = await lidMapping.getLIDForPN(candidatePn).catch(() => null)
+          addNormalized(mapped)
+        }
+      }
+    } else {
+      if (pn.endsWith('@s.whatsapp.net')) addNormalized(pn)
+      else if (id.endsWith('@s.whatsapp.net')) addNormalized(id)
+      else if (lidMapping?.getPNForLID) {
+        const candidateLid = lid.endsWith('@lid') ? lid : id.endsWith('@lid') ? id : ''
+        if (candidateLid) {
+          const mapped = await lidMapping.getPNForLID(candidateLid).catch(() => null)
+          addNormalized(mapped)
+        }
+      }
+    }
+  }
+
+  if (useLid) {
+    addNormalized(sock?.user?.lid || sock?.authState?.creds?.me?.lid)
+  } else {
+    addNormalized(sock?.user?.id || sock?.authState?.creds?.me?.jid || sock?.authState?.creds?.me?.id)
+  }
+
+  if (jidSet.size === 0) return null
+  const unique = [...jidSet].sort()
+  const digest = createHash('sha1').update(unique.join('')).digest()
+  return '1:' + digest.subarray(0, 6).toString('base64')
 }
 
 function collectRemoteGroupTargets(sock, resolvedMeta, preferredJids = []) {
@@ -1347,7 +1101,7 @@ async function ensureCallManager(sock) {
 
   bindVoiceChatObserver(sock)
 
-  if (callManager && attachedSock === sock) {
+  if (callManager && attachedSock === sock && !callManager.destroyed) {
     return callManager
   }
 
@@ -1356,7 +1110,7 @@ async function ensureCallManager(sock) {
   }
 
   callManagerInitPromise = (async () => {
-    if (callManager && attachedSock !== sock) {
+    if (callManager && (attachedSock !== sock || callManager.destroyed)) {
       teardownActiveSession('socket_reattached')
       const oldManager = callManager
       callManager = null
@@ -1364,27 +1118,15 @@ async function ensureCallManager(sock) {
       await oldManager.destroy().catch(() => {})
     }
 
-    const voipSock = createVoiceChatSocketProxy(sock)
-    const manager = createCallManager(voipSock, { dialRelay: createVoiceChatRelayDialer(18_000) })
-    manager.on('error', () => {})
-    manager.on('incoming', (incoming) => {
-      if (!incoming?.isGroup || !incoming.groupJid) return
-      pendingGroupOffers.set(incoming.groupJid, {
-        call: incoming,
-        callId: incoming.id,
-        receivedAt: Date.now()
-      })
-      observedCallIdToGroup.set(incoming.id, incoming.groupJid)
-    })
-    manager.on('missed', (callId) => {
-      removePendingOnlyById(callId)
-    })
-    manager.on('endedElsewhere', (callId) => {
-      removePendingOnlyById(callId)
+    const manager = new GroupCallManagerV3(sock, { logger })
+
+    manager.on('error', (err) => {
+      logger.warn(`[PlayCall] Engine error: ${err?.message || err}`)
     })
 
     callManager = manager
     attachedSock = sock
+    void getYoutubeAudioMod().then((m) => m.warmYouTubeSabrBackground?.()).catch(() => {})
     sock.registerSocketEndHandler?.(() => {
       teardownActiveSession('socket_closed')
     })
@@ -1398,146 +1140,507 @@ async function ensureCallManager(sock) {
   }
 }
 
+async function openStreamingHttpOpus(streamUrl, headers = {}) {
+  const res = await fetch(streamUrl, {
+    headers,
+    signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)
+  })
+  if (!res.ok || !res.body) {
+    await res.body?.cancel?.().catch(() => {})
+    return null
+  }
+  const ct = String(res.headers.get('content-type') || '').toLowerCase()
+  if (ct.includes('text/html') || ct.includes('application/json')) {
+    await res.body.cancel().catch(() => {})
+    return null
+  }
+  const contentLen = Number(res.headers.get('content-length') || 0)
+  if (contentLen > MAX_AUDIO_BYTES) {
+    await res.body.cancel().catch(() => {})
+    throw new ValidationRejectionError(
+      'size_exceeded',
+      `Ukuran audio YouTube melebihi batas maksimal ${MAX_AUDIO_MB} MB.`,
+      { sizeBytes: contentLen, maxBytes: MAX_AUDIO_BYTES }
+    )
+  }
+
+  const nodeBody = Readable.fromWeb(res.body)
+  const piped = await createLiveOpusFrameStream(nodeBody, {
+    maxBytes: MAX_AUDIO_BYTES,
+    warmupFrames: 20,
+    warmupTimeoutMs: STREAM_WARMUP_TIMEOUT_MS,
+    onAbort: () => {
+      try {
+        nodeBody.destroy()
+      } catch {}
+    }
+  })
+  if (!piped.ok) {
+    if (piped.reason === 'size_exceeded') {
+      throw new ValidationRejectionError(
+        'size_exceeded',
+        `Ukuran audio YouTube melebihi batas maksimal ${MAX_AUDIO_MB} MB.`,
+        { maxBytes: MAX_AUDIO_BYTES }
+      )
+    }
+    return null
+  }
+  return piped
+}
+
+async function openYtDlpStreamingOpus(canonicalUrl) {
+  if (!(await hasYtDlpBinary())) return null
+  const ytdlpBin = process.env.YTDLP_PATH || 'yt-dlp'
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--js-runtimes', 'node',
+    '--extractor-args', 'youtube:player_client=android,ios,mweb',
+    '-f', 'bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best',
+    '-o', '-'
+  ]
+  if (process.env.YT_COOKIES_PATH && fs.existsSync(process.env.YT_COOKIES_PATH)) {
+    args.push('--cookies', process.env.YT_COOKIES_PATH)
+  }
+  if (process.env.YT_PROXY) {
+    args.push('--proxy', process.env.YT_PROXY)
+  }
+  args.push(canonicalUrl)
+
+  const ytdlpProc = spawn(ytdlpBin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+  let killed = false
+  const killYtDlp = () => {
+    if (killed) return
+    killed = true
+    try {
+      if (ytdlpProc.exitCode === null) ytdlpProc.kill('SIGKILL')
+    } catch {}
+  }
+
+  ytdlpProc.once('error', () => killYtDlp())
+
+  const piped = await createLiveOpusFrameStream(ytdlpProc.stdout, {
+    maxBytes: MAX_AUDIO_BYTES,
+    warmupFrames: 20,
+    warmupTimeoutMs: 14 * 1000,
+    onAbort: killYtDlp
+  })
+  if (!piped.ok) {
+    killYtDlp()
+    if (piped.reason === 'size_exceeded') {
+      throw new ValidationRejectionError(
+        'size_exceeded',
+        `Ukuran stream audio melebihi batas maksimal ${MAX_AUDIO_MB} MB.`,
+        { maxBytes: MAX_AUDIO_BYTES }
+      )
+    }
+    return null
+  }
+  return piped
+}
+
+/**
+ * Opens a live-streaming 60 ms Standard Opus pipeline without waiting for full download,
+ * feeding the native Go `voip-core` loopback TCP audio channel.
+ */
+export async function openStreamingYouTubeTrack(rawUrl) {
+  const parsed = extractYouTubeVideoId(rawUrl)
+  if (!parsed) {
+    throw new ValidationRejectionError('unavailable', 'Tautan YouTube tidak valid atau ID video tidak dikenali.')
+  }
+
+  void pruneStaleTempFiles()
+  const oembedPromise = fetchYouTubeOembedMeta(parsed.canonicalUrl)
+
+  let title = ''
+  let author = ''
+  let knownDurationSec = 0
+  let streamPipe = null
+
+  // Tier 1A (Fast Hybrid Sidecar): yt-dlp stdout -> FFmpeg 60 ms Opus pipe when installed.
+  streamPipe = await openYtDlpStreamingOpus(parsed.canonicalUrl)
+
+  // Tier 1B (Pure-Node Live SABR): Web ReadableStream -> FFmpeg 60 ms Opus pipe (no temp disk file).
+  if (!streamPipe) {
+    const { openYouTubeAudioStreamViaSabr } = await getYoutubeAudioMod()
+    const sabrRes = await openYouTubeAudioStreamViaSabr(parsed.videoId, {
+      maxDurationSec: MAX_DURATION_SEC,
+      maxBytes: MAX_AUDIO_BYTES,
+      timeoutMs: 3 * 60 * 60 * 1000
+    })
+
+    if (sabrRes?.rejection === 'live_not_supported') {
+      throw new ValidationRejectionError(
+        'live_not_supported',
+        'Siaran langsung (live stream) YouTube belum didukung untuk pemutaran panggilan.'
+      )
+    }
+    if (sabrRes?.rejection === 'duration_exceeded') {
+      throw new ValidationRejectionError(
+        'duration_exceeded',
+        `Durasi audio (${formatDurationClock(sabrRes.durationSec)}) melebihi batas maksimal ${formatDurationClock(MAX_DURATION_SEC)}.`,
+        { durationSec: sabrRes.durationSec, maxDurationSec: MAX_DURATION_SEC }
+      )
+    }
+    if (sabrRes?.rejection === 'size_exceeded') {
+      throw new ValidationRejectionError(
+        'size_exceeded',
+        `Ukuran stream audio melebihi batas maksimal ${MAX_AUDIO_MB} MB.`,
+        { sizeBytes: sabrRes.sizeBytes || MAX_AUDIO_BYTES, maxBytes: MAX_AUDIO_BYTES }
+      )
+    }
+
+    if (sabrRes?.ok && sabrRes.stream) {
+      title = sabrRes.title || ''
+      author = sabrRes.author || ''
+      knownDurationSec = Number(sabrRes.durationSec || 0)
+      const sabrPiped = await createLiveOpusFrameStream(sabrRes.stream, {
+        maxBytes: MAX_AUDIO_BYTES,
+        warmupFrames: 20,
+        warmupTimeoutMs: STREAM_WARMUP_TIMEOUT_MS,
+        onAbort: sabrRes.abort
+      })
+      if (sabrPiped.ok) {
+        streamPipe = sabrPiped
+      } else {
+        sabrRes.abort?.()
+        if (sabrPiped.reason === 'size_exceeded') {
+          throw new ValidationRejectionError(
+            'size_exceeded',
+            `Ukuran stream audio melebihi batas maksimal ${MAX_AUDIO_MB} MB.`,
+            { maxBytes: MAX_AUDIO_BYTES }
+          )
+        }
+      }
+    }
+  }
+
+  // Tier 2: Optional Cobalt HTTP stream -> FFmpeg 60 ms Opus live pipe.
+  if (!streamPipe) {
+    const cobaltCandidate = await fetchCobaltAudioCandidate(parsed.canonicalUrl)
+    if (cobaltCandidate?.url) {
+      if (!title && cobaltCandidate.title) title = cobaltCandidate.title
+      streamPipe = await openStreamingHttpOpus(cobaltCandidate.url, { 'User-Agent': LOADER_USER_AGENT })
+    }
+  }
+
+  // Tier 3: InnerTube direct stream -> FFmpeg 60 ms Opus live pipe.
+  if (!streamPipe) {
+    const innerTube = await fetchInnerTubeAudioCandidate(parsed.videoId)
+    if (!title && innerTube?.title) title = innerTube.title
+    if (!author && innerTube?.author) author = innerTube.author
+    if (!knownDurationSec && innerTube?.durationSec) knownDurationSec = Number(innerTube.durationSec)
+
+    if (innerTube?.format?.url) {
+      streamPipe = await openStreamingHttpOpus(innerTube.format.url, { 'User-Agent': innerTube.userAgent })
+    }
+  }
+
+  // Tier 4: File-download fallback wrapped in live 60 ms Opus file streamer.
+  if (!streamPipe) {
+    const downloaded = await resolveAndDownloadYouTubeAudio(parsed.canonicalUrl, { skipTranscode: true })
+    const filePiped = await createFileOpusFrameStream(downloaded.filePath, {
+      warmupFrames: 10,
+      warmupTimeoutMs: STREAM_WARMUP_TIMEOUT_MS
+    }).catch(() => ({ ok: false }))
+    if (!filePiped.ok) {
+      safeUnlink(downloaded.filePath)
+      throw new ValidationRejectionError(
+        'unavailable',
+        'Audio YouTube berhasil diunduh namun gagal didekode ke stream Opus untuk panggilan.'
+      )
+    }
+    return {
+      videoId: downloaded.videoId,
+      url: downloaded.url,
+      title: downloaded.title,
+      author: downloaded.author,
+      durationSec: downloaded.durationSec,
+      sizeBytes: downloaded.sizeBytes,
+      filePath: downloaded.filePath,
+      mimetype: 'audio/ogg; codecs=opus',
+      streaming: true,
+      opusHandle: filePiped.streamHandle,
+      cleanup: () => filePiped.streamHandle?.cleanup?.()
+    }
+  }
+
+  const oembed = (!title || !author) ? await oembedPromise : null
+  if (!title) title = oembed?.title || `YouTube (${parsed.videoId})`
+  if (!author) author = oembed?.author || 'YouTube'
+
+  return {
+    videoId: parsed.videoId,
+    url: parsed.canonicalUrl,
+    title,
+    author,
+    durationSec: knownDurationSec,
+    mimetype: 'audio/ogg; codecs=opus',
+    streaming: true,
+    opusHandle: streamPipe.streamHandle,
+    cleanup: () => streamPipe.streamHandle?.cleanup?.()
+  }
+}
+
+async function resolveFastQueueTrackMeta(parsedUrl) {
+  const oembed = await fetchYouTubeOembedMeta(parsedUrl.canonicalUrl)
+  return {
+    videoId: parsedUrl.videoId,
+    url: parsedUrl.canonicalUrl,
+    title: oembed?.title || `YouTube (${parsedUrl.videoId})`,
+    author: oembed?.author || 'YouTube',
+    durationSec: 0,
+    lazyStream: true
+  }
+}
+
+async function joinGroupVoiceChat({ manager, groupJid, remoteTargets, resolvePhash }) {
+  const { actionMode, session } = await manager.joinOrStartGroupVoiceChat({
+    groupJid,
+    remoteTargets,
+    resolvePhash
+  })
+  return { actionMode, call: session }
+}
+
 function startTrackPlayback(session, track) {
   clearSessionIdleTimer(session)
-  if (!process.env.FFMPEG_PATH && ffmpegStatic) {
-    process.env.FFMPEG_PATH = ffmpegStatic
-  }
-  const resource = track.rawType
-    ? createAudioResource(fs.createReadStream(track.filePath, { highWaterMark: 64 * 1024 }), {
-        inputType: StreamType.Raw,
-        metadata: track
-      })
-    : createAudioResource(track.filePath, { metadata: track })
+  stopActiveTrackResources(session)
+
+  session.activeTrackCleanup = track.cleanup || (() => track.opusHandle?.cleanup?.())
   session.currentTrack = track
-  session.currentResource = resource
   session.playbackStarted = true
-  session.player.play(resource)
+  session.call.attachOpusStream(track.opusHandle)
+  ensureSessionPlayback(session)
 }
 
 function ensureSessionPlayback(session) {
   if (!session || activeSession !== session || session.call.status === CallStatus.Ended) return
-  const hasRemoteParticipant = session.call.status === CallStatus.Active || (session.call.participants?.length || 0) > 1
-  if (!hasRemoteParticipant) return
-
-  if (session.player.state.status === AudioPlayerStatus.AutoPaused) {
-    session.player.unpause()
-    return
-  }
-
-  if (session.currentTrack && session.player.state.status === AudioPlayerStatus.Idle && !session.replacingTrack) {
-    session.replacingTrack = true
-    try {
-      startTrackPlayback(session, session.currentTrack)
-    } finally {
-      session.replacingTrack = false
-    }
-  }
+  session.call.feeder?.setPaused?.(Boolean(session.muted))
 }
 
-function advanceSessionQueue(session) {
+async function advanceSessionQueue(session) {
+  if (!session || session.advancingQueue) return
+  session.advancingQueue = true
   clearSessionIdleTimer(session)
-  const finishedPath = session.currentTrack?.filePath
-  if (finishedPath) {
-    session.fileMap.delete(finishedPath)
-    safeUnlink(finishedPath)
-  }
-  session.currentTrack = null
-  session.currentResource = null
 
-  if (session.queue.length > 0 && session.call.status !== CallStatus.Ended) {
-    const nextTrack = session.queue.shift()
-    const shouldPlayNow =
-      session.playbackStarted ||
-      session.call.status === CallStatus.Active ||
-      (session.call.participants?.length || 0) > 1
-    if (shouldPlayNow) {
+  try {
+    stopActiveTrackResources(session)
+    const finishedPath = session.currentTrack?.filePath
+    if (finishedPath) {
+      session.fileMap.delete(finishedPath)
+      safeUnlink(finishedPath)
+    }
+    session.currentTrack = null
+
+    while (session.queue.length > 0 && activeSession === session && session.call.status !== CallStatus.Ended) {
+      let nextTrack = session.queue.shift()
+      if (nextTrack?.lazyStream && nextTrack.url) {
+        try {
+          nextTrack = await openStreamingYouTubeTrack(nextTrack.url)
+        } catch (err) {
+          logger.warn(`[PlayCall] Gagal membuka stream antrean: ${err?.message || err}`)
+          continue
+        }
+        if (activeSession !== session || session.call.status === CallStatus.Ended) {
+          nextTrack?.cleanup?.()
+          safeUnlink(nextTrack?.filePath)
+          return
+        }
+        if (nextTrack?.filePath) session.fileMap.set(nextTrack.filePath, nextTrack)
+      }
+
       session.replacingTrack = true
       try {
         startTrackPlayback(session, nextTrack)
       } finally {
         session.replacingTrack = false
       }
-    } else {
-      session.currentTrack = nextTrack
+      return
     }
+
+    if (session.loadingInitialTrack) return
+
+    if (activeSession === session && session.call.status !== CallStatus.Ended) {
+      session.idleTimer = setTimeout(() => {
+        session.idleTimer = null
+        if (activeSession !== session || session.loadingInitialTrack || session.currentTrack || session.queue.length > 0) return
+        session.explicitStop = true
+        session.call.hangup('idle_timeout').catch(() => {})
+      }, IDLE_GRACE_MS)
+      session.idleTimer.unref?.()
+    }
+  } finally {
+    session.advancingQueue = false
+  }
+}
+
+async function attemptAutoRejoinSession(oldSession, resumeUrl, preservedQueue = []) {
+  if (!oldSession?.sock || oldSession.explicitStop) return
+  if ((oldSession.rejoinAttempts || 0) >= 1) {
+    if (activeSession === oldSession) activeSession = null
     return
   }
 
-  if (activeSession === session && session.call.status !== CallStatus.Ended) {
-    session.idleTimer = setTimeout(() => {
-      session.idleTimer = null
-      if (activeSession !== session || session.currentTrack || session.queue.length > 0) return
-      session.call.hangup().catch(() => {})
-    }, IDLE_GRACE_MS)
-    session.idleTimer.unref?.()
+  oldSession.rejoinAttempts = (oldSession.rejoinAttempts || 0) + 1
+  const attemptNum = oldSession.rejoinAttempts
+  const { sock, groupJid, groupName, resolvedMeta, remoteTargets } = oldSession
+
+  logger.warn(
+    `[PlayCall] Sesi Voice Chat terputus tidak terduga (${groupName}). Mencoba Auto-Rejoin #${attemptNum}/1...`
+  )
+
+  try {
+    await oldSession.call?.hangup?.('rejoin_cleanup').catch(() => {})
+    await new Promise((r) => setTimeout(r, 900))
+    if (oldSession.explicitStop || activeSession !== oldSession) return
+
+    const manager = await resetCallManager(sock)
+    let newCall = null
+    try {
+      const res = await joinGroupVoiceChat({
+        sock,
+        manager,
+        groupJid,
+        remoteTargets,
+        resolvedMeta,
+        resolvePhash: () => (resolvedMeta ? resolveGroupVoiceChatPhash(sock, groupJid, resolvedMeta) : null)
+      })
+      newCall = res?.call || null
+    } catch {
+      newCall = null
+    }
+
+    if (!newCall || oldSession.explicitStop || activeSession !== oldSession) {
+      if (activeSession === oldSession) activeSession = null
+      return
+    }
+
+    const recovered = {
+      ...oldSession,
+      call: newCall,
+      callId: newCall.id,
+      rejoinInProgress: false,
+      loadingInitialTrack: Boolean(resumeUrl),
+      playbackStarted: false,
+      replacingTrack: false,
+      advancingQueue: false,
+      idleTimer: null,
+      activeTrackCleanup: null,
+      currentTrack: null,
+      queue: preservedQueue.filter(Boolean)
+    }
+
+    activeSession = recovered
+    attachCallLifecycle(recovered)
+
+    if (resumeUrl) {
+      const resumedTrack = await openStreamingYouTubeTrack(resumeUrl)
+      if (activeSession !== recovered || recovered.call.status === CallStatus.Ended) {
+        resumedTrack?.cleanup?.()
+        safeUnlink(resumedTrack?.filePath)
+        return
+      }
+      recovered.loadingInitialTrack = false
+      if (resumedTrack.filePath) recovered.fileMap.set(resumedTrack.filePath, resumedTrack)
+      recovered.replacingTrack = true
+      try {
+        startTrackPlayback(recovered, resumedTrack)
+      } finally {
+        recovered.replacingTrack = false
+      }
+    }
+
+    logger.success(`[PlayCall] Auto-Rejoin #${attemptNum} berhasil untuk ${groupName} (${newCall.id}).`)
+  } catch (err) {
+    logger.warn(`[PlayCall] Auto-Rejoin #${attemptNum} gagal: ${err?.message || err}`)
+    if (activeSession === oldSession) {
+      activeSession = null
+    }
   }
 }
 
 function attachCallLifecycle(session) {
-  const { call, player, sock } = session
+  const { call, sock } = session
 
-  call.on('error', () => {})
+  call.on('error', (err) => {
+    logger.warn(`[PlayCall] Fault panggilan (${session.callId}): ${err?.message || err}`)
+  })
 
   call.on('participantJoin', (participant) => {
     if (participant?.jid && sock) {
-      warmGroupCallSessions(sock, [participant.jid])
+      warmGroupCallSessions(sock, [participant.jid], session)
     }
     ensureSessionPlayback(session)
   })
 
   call.on('rosterUpdate', (update) => {
     if (sock && Array.isArray(update?.participants)) {
-      const joining = update.participants.map((p) => p?.jid).filter(Boolean)
-      if (joining.length > 0) {
-        warmGroupCallSessions(sock, joining)
+      const connectedJoining = update.participants
+        .filter((p) => p?.state === 'connected')
+        .map((p) => p?.jid)
+        .filter(Boolean)
+      if (connectedJoining.length > 0) {
+        warmGroupCallSessions(sock, connectedJoining, session)
       }
     }
     ensureSessionPlayback(session)
   })
 
-  call.on('debug', (event) => {
-    if (event?.type === 'groupRekeyFailed' && sock && call.status !== CallStatus.Ended) {
-      const rosterJids = (call.groupState?.snapshot?.participants || []).map((p) => p?.jid).filter(Boolean)
-      if (rosterJids.length > 0) {
-        warmGroupCallSessions(sock, rosterJids)
+  call.on(CallStatus.Active, () => {
+    if (sock) {
+      const connectedRosterJids = (call.connectedParticipants || [])
+        .map((p) => p?.jid)
+        .filter(Boolean)
+      if (connectedRosterJids.length > 0) {
+        warmGroupCallSessions(sock, connectedRosterJids, session)
       }
     }
+    ensureSessionPlayback(session)
   })
 
-  player.on('error', () => {
-    if (activeSession === session) {
-      advanceSessionQueue(session)
-    }
-  })
-
-  call.on('stateChange', (_oldState, newState) => {
-    if (activeSession !== session) return
-
-    if (newState.status === CallStatus.Active) {
-      ensureSessionPlayback(session)
-      return
-    }
-
-    if (newState.status === CallStatus.Ended) {
-      activeSession = null
-      clearSessionIdleTimer(session)
-      session.replacingTrack = true
-      try {
-        player.stop()
-      } catch {}
-      try {
-        session.subscription?.unsubscribe?.()
-      } catch {}
-      cleanupSessionFiles(session)
-    }
-  })
-
-  player.on(AudioPlayerStatus.Idle, () => {
+  call.on('trackEnded', () => {
     if (activeSession !== session || !session.playbackStarted || session.replacingTrack) {
       return
     }
-    advanceSessionQueue(session)
+    void advanceSessionQueue(session)
+  })
+
+  call.on(CallStatus.Ended, () => {
+    if (activeSession !== session) return
+    const endReason = call.endReason || {}
+    const peerReasonStr = String(endReason.reason || '').toLowerCase()
+    const livedMs = Date.now() - Number(session.startedAt || 0)
+    const shouldRecover =
+      !session.explicitStop &&
+      !session.rejoinInProgress &&
+      endReason.by !== 'local' &&
+      endReason.by !== 'connection' &&
+      peerReasonStr !== 'group_call_ended' &&
+      peerReasonStr !== 'ended_by_creator' &&
+      peerReasonStr !== 'empty' &&
+      livedMs >= 10_000 &&
+      (session.rejoinAttempts || 0) < 1 &&
+      Boolean(session.currentTrack?.url || session.lastRequestedUrl || session.standbyMode)
+
+    const resumeUrl = session.currentTrack?.url || session.lastRequestedUrl || null
+    const preservedQueue = [...(session.queue || [])]
+
+    clearSessionIdleTimer(session)
+    if (session.unpauseTimer) {
+      clearTimeout(session.unpauseTimer)
+      session.unpauseTimer = null
+    }
+    session.replacingTrack = true
+    stopActiveTrackResources(session)
+    cleanupSessionFiles(session)
+
+    if (shouldRecover) {
+      session.rejoinInProgress = true
+      void attemptAutoRejoinSession(session, resumeUrl, preservedQueue)
+    } else {
+      activeSession = null
+    }
   })
 }
 
@@ -1577,65 +1680,13 @@ async function resetCallManager(sock) {
   return await ensureCallManager(sock)
 }
 
-async function tryJoinExistingGroupVoiceChat(manager, sock, groupJid) {
-  let activeMgr = manager
-  let pendingEntry = pendingGroupOffers.get(groupJid)
-
-  if (!pendingEntry || !activeMgr.ringing?.has(pendingEntry.callId)) {
-    const observed = observedGroupOffers.get(groupJid)
-    if (observed?.node) {
-      const replayNode = {
-        ...observed.node,
-        attrs: { ...(observed.node.attrs || {}) }
-      }
-      delete replayNode.attrs.offline
-
-      pendingVoiceChatGroupJids.add(groupJid)
-      try {
-        await activeMgr.ingest(encodeBinaryNode(replayNode)).catch(() => {})
-      } finally {
-        pendingVoiceChatGroupJids.delete(groupJid)
-      }
-      pendingEntry = pendingGroupOffers.get(groupJid)
-
-      // If this VoipEngine already saw/ended that callId before !pc stop while humans remain in the Voice Chat,
-      // recreate CallManager once and replay the observed offer into a clean engine instance.
-      if ((!pendingEntry || !activeMgr.ringing?.has(pendingEntry.callId)) && !reconcileActiveSession() && sock) {
-        try {
-          activeMgr = await resetCallManager(sock)
-          pendingVoiceChatGroupJids.add(groupJid)
-          try {
-            await activeMgr.ingest(encodeBinaryNode(replayNode)).catch(() => {})
-          } finally {
-            pendingVoiceChatGroupJids.delete(groupJid)
-          }
-          pendingEntry = pendingGroupOffers.get(groupJid)
-        } catch {}
-      }
-    }
-  }
-
-  if (!pendingEntry?.call || !activeMgr.ringing?.has(pendingEntry.callId)) {
-    return { call: null, manager: activeMgr }
-  }
-
-  try {
-    const joinedCall = await pendingEntry.call.accept()
-    pendingGroupOffers.delete(groupJid)
-    return { call: joinedCall, manager: activeMgr }
-  } catch {
-    removeObservedCallById(pendingEntry.callId)
-    pendingGroupOffers.delete(groupJid)
-    return { call: null, manager: activeMgr }
-  }
-}
-
 /**
- * Starts or joins a group VoIP call or enqueues/replaces a YouTube audio track in the active group call.
+ * Joins an existing group Voice Chat or opens a new standby Voice Chat room immediately
+ * (Discord music bot style) so subsequent `!pc <link|query>` commands stream with zero reconnect.
  */
-export async function playYouTubeInGroupCall(
+export async function joinOrStandbyGroupCall(
   sock,
-  { groupJid, groupMetadata = null, url, requestedBy = '', requestedByJid = '', requestedByAltJid = '', replaceCurrent = false }
+  { groupJid, groupMetadata = null, requestedBy = '', requestedByJid = '', requestedByAltJid = '' }
 ) {
   const initialConflict = getPlayCallConflict(groupJid)
   if (initialConflict) {
@@ -1655,135 +1706,57 @@ export async function playYouTubeInGroupCall(
     }
   }
 
-  const isNewSessionFlow = !reconcileActiveSession()
-  const startToken = Symbol('playcall_start')
-  if (isNewSessionFlow) {
-    pendingCallStart = {
-      token: startToken,
-      groupJid,
-      groupName: groupMetadata?.subject || groupJid,
-      startedAt: Date.now()
+  const existingSession = reconcileActiveSession()
+  if (existingSession && existingSession.groupJid === groupJid) {
+    existingSession.standbyMode = true
+    if (!existingSession.currentTrack && !existingSession.loadingInitialTrack) {
+      clearSessionIdleTimer(existingSession)
+      existingSession.idleTimer = setTimeout(() => {
+        existingSession.idleTimer = null
+        if (activeSession !== existingSession || existingSession.loadingInitialTrack || existingSession.currentTrack || existingSession.queue.length > 0) return
+        existingSession.explicitStop = true
+        existingSession.call.hangup('idle_timeout').catch(() => {})
+      }, IDLE_GRACE_MS)
+      existingSession.idleTimer.unref?.()
+    }
+    const connectedParticipants = Array.isArray(existingSession.call?.connectedParticipants)
+      ? existingSession.call.connectedParticipants.length
+      : 0
+    return {
+      ok: true,
+      action: 'already_active',
+      callId: existingSession.callId,
+      currentTrack: existingSession.currentTrack,
+      connectedParticipants
     }
   }
 
-  let track
+  const startToken = Symbol('playcall_standby')
+  pendingCallStart = {
+    token: startToken,
+    groupJid,
+    groupName: groupMetadata?.subject || groupJid,
+    startedAt: Date.now(),
+    aborted: false
+  }
+
   try {
-    try {
-      track = await resolveAndDownloadYouTubeAudio(url)
-    } catch (err) {
-      if (err instanceof ValidationRejectionError) {
-        return {
-          ok: false,
-          reason: err.reason,
-          message: err.message,
-          ...err.details
-        }
-      }
-      throw err
+    const [manager, resolvedMeta] = await Promise.all([
+      ensureCallManager(sock),
+      withTimeout(sock.groupMetadata(groupJid), 4500, 'groupMetadata').catch(() => groupMetadata),
+      pendingTeardownPromise ? pendingTeardownPromise.catch(() => {}) : Promise.resolve()
+    ])
+
+    if (pendingCallStart?.token !== startToken || pendingCallStart?.aborted) {
+      return { ok: false, reason: 'aborted_by_user' }
     }
 
-    const postDownloadConflict = getPlayCallConflict(groupJid)
-    if (postDownloadConflict) {
-      safeUnlink(track.filePath)
-      return {
-        ok: false,
-        reason: 'busy_other_group',
-        activeGroupJid: postDownloadConflict.activeGroupJid,
-        activeGroupName: postDownloadConflict.activeGroupName
-      }
-    }
-
-    let manager
-    try {
-      manager = await ensureCallManager(sock)
-    } catch (err) {
-      safeUnlink(track.filePath)
-      throw err
-    }
-
-    const currentActive = reconcileActiveSession()
-    if (currentActive && currentActive.groupJid === groupJid) {
-      const session = currentActive
-      session.fileMap.set(track.filePath, track)
-      clearSessionIdleTimer(session)
-
-      if (replaceCurrent) {
-        for (const oldItem of session.queue) {
-          if (oldItem.filePath && oldItem.filePath !== session.currentTrack?.filePath) {
-            session.fileMap.delete(oldItem.filePath)
-            safeUnlink(oldItem.filePath)
-          }
-        }
-        session.queue = []
-        const prevPath = session.currentTrack?.filePath
-
-        if (session.playbackStarted || session.call.status === CallStatus.Active || (session.call.participants?.length || 0) > 1) {
-          session.replacingTrack = true
-          try {
-            startTrackPlayback(session, track)
-          } finally {
-            session.replacingTrack = false
-          }
-        } else {
-          session.currentTrack = track
-        }
-
-        if (prevPath && prevPath !== track.filePath) {
-          session.fileMap.delete(prevPath)
-          safeUnlink(prevPath)
-        }
-
-        return {
-          ok: true,
-          action: 'replaced',
-          callId: session.callId,
-          track
-        }
-      }
-
-      if (!session.currentTrack && (session.playbackStarted || session.call.status === CallStatus.Active || (session.call.participants?.length || 0) > 1)) {
-        startTrackPlayback(session, track)
-        return {
-          ok: true,
-          action: 'queued',
-          callId: session.callId,
-          position: 1,
-          track
-        }
-      }
-
-      session.queue.push(track)
-      return {
-        ok: true,
-        action: 'queued',
-        callId: session.callId,
-        position: session.queue.length,
-        track
-      }
-    }
-
-    let resolvedMeta = null
-    try {
-      resolvedMeta = await withTimeout(sock.groupMetadata(groupJid), 8000, 'groupMetadata')
-    } catch {
-      resolvedMeta = groupMetadata
-    }
     if (!resolvedMeta) {
-      safeUnlink(track.filePath)
-      throw new Error('Gagal mengambil metadata grup terbaru untuk memulai Berbincang Grup.')
+      throw new Error('Gagal mengambil metadata grup terbaru untuk masuk ke Berbincang Grup.')
     }
     if (pendingCallStart?.token === startToken && resolvedMeta?.subject) {
       pendingCallStart.groupName = resolvedMeta.subject
     }
-
-    if (pendingTeardownPromise) {
-      await pendingTeardownPromise.catch(() => {})
-    }
-
-    let joinResult = await tryJoinExistingGroupVoiceChat(manager, sock, groupJid)
-    manager = joinResult.manager
-    let call = joinResult.call
-    let actionMode = call ? 'joined' : 'started'
 
     const participantTotal = Number(resolvedMeta.participants?.length || resolvedMeta.size || 0)
     const requesterAliases = new Set(
@@ -1798,12 +1771,366 @@ export async function playYouTubeInGroupCall(
       if (storedLid) requesterAliases.add(storedLid)
     }
 
-    let remoteTargets = collectRemoteGroupTargets(sock, resolvedMeta, [...requesterAliases])
-    const primaryTargets = remoteTargets.slice(0, 31)
+    const remoteTargets = collectRemoteGroupTargets(sock, resolvedMeta, [...requesterAliases])
+    const observedVoiceChat = getObservedGroupVoiceChat(groupJid) || getObservedGroupVoiceHint(groupJid)
 
-    if (!call) {
+    if (!observedVoiceChat) {
       if (remoteTargets.length === 0) {
-        safeUnlink(track.filePath)
+        return { ok: false, reason: 'no_remote_members' }
+      }
+      if (resolvedMeta.isCommunityAnnounce) {
+        return { ok: false, reason: 'community_announce_not_supported' }
+      }
+    }
+
+    let joinResult
+    try {
+      joinResult = await joinGroupVoiceChat({
+        sock,
+        manager,
+        groupJid,
+        remoteTargets,
+        resolvedMeta,
+        resolvePhash: () => resolveGroupVoiceChatPhash(sock, groupJid, resolvedMeta)
+      })
+    } catch (err) {
+      const msg = err?.message || String(err)
+      const code = String(err?.code || msg.match(/(?:error|code)\s+(\d+)/i)?.[1] || '')
+      if (code) {
+        return {
+          ok: false,
+          reason: 'offer_rejected',
+          code,
+          targetCount: Math.min(31, remoteTargets.length),
+          participantTotal,
+          announce: Boolean(resolvedMeta.announce),
+          message: msg
+        }
+      }
+      throw err
+    }
+
+    if (pendingCallStart?.token !== startToken || pendingCallStart?.aborted) {
+      await joinResult?.call?.hangup?.('user_stop').catch(() => {})
+      return { ok: false, reason: 'aborted_by_user' }
+    }
+
+    const call = joinResult.call
+    const actionMode = joinResult.actionMode || 'started'
+
+    const session = {
+      sock,
+      groupJid,
+      groupName: resolvedMeta?.subject || groupJid,
+      resolvedMeta,
+      remoteTargets,
+      call,
+      callId: call.id,
+      startedAt: Date.now(),
+      startedBy: requestedBy || '',
+      lastRequestedUrl: '',
+      standbyMode: true,
+      muted: false,
+      explicitStop: false,
+      rejoinAttempts: 0,
+      rejoinInProgress: false,
+      playbackStarted: false,
+      loadingInitialTrack: false,
+      pendingReplaceTrack: null,
+      replacingTrack: false,
+      advancingQueue: false,
+      idleTimer: null,
+      warmedJids: new Set(),
+      warmingInProgress: false,
+      lastRekeyWarmAt: 0,
+      activeTrackCleanup: null,
+      currentTrack: null,
+      queue: [],
+      fileMap: new Map()
+    }
+    activeSession = session
+    attachCallLifecycle(session)
+
+    if (pendingCallStart?.token === startToken) {
+      pendingCallStart = null
+    }
+
+    if (activeSession !== session || session.call.status === CallStatus.Ended) {
+      return { ok: false, reason: 'call_ended' }
+    }
+
+    session.idleTimer = setTimeout(() => {
+      session.idleTimer = null
+      if (activeSession !== session || session.loadingInitialTrack || session.currentTrack || session.queue.length > 0) return
+      session.explicitStop = true
+      session.call.hangup('idle_timeout').catch(() => {})
+    }, IDLE_GRACE_MS)
+    session.idleTimer.unref?.()
+
+    const participantsCount = Math.max(0, (resolvedMeta?.participants?.length || 1) - 1)
+    const connectedParticipants = Array.isArray(call?.connectedParticipants) ? call.connectedParticipants.length : 0
+    return {
+      ok: true,
+      action: actionMode,
+      callId: call.id,
+      participantCount: participantsCount,
+      connectedParticipants
+    }
+  } finally {
+    if (pendingCallStart?.token === startToken) {
+      pendingCallStart = null
+    }
+  }
+}
+
+/**
+ * Starts or joins a group VoIP call or enqueues/replaces a YouTube audio track in the active group call.
+ */
+export async function playYouTubeInGroupCall(
+  sock,
+  { groupJid, groupMetadata = null, url = '', query = '', requestedBy = '', requestedByJid = '', requestedByAltJid = '', replaceCurrent = false }
+) {
+  const initialConflict = getPlayCallConflict(groupJid)
+  if (initialConflict) {
+    return {
+      ok: false,
+      reason: 'busy_other_group',
+      activeGroupJid: initialConflict.activeGroupJid,
+      activeGroupName: initialConflict.activeGroupName
+    }
+  }
+
+  if (pendingCallStart && pendingCallStart.groupJid === groupJid) {
+    return {
+      ok: false,
+      reason: 'busy_same_group',
+      groupName: pendingCallStart.groupName || groupJid
+    }
+  }
+
+  let parsedUrl = extractYouTubeVideoId(url)
+  if (!parsedUrl) {
+    const searchText = String(query || url || '').trim()
+    if (!searchText || /^https?:\/\//i.test(searchText)) {
+      return {
+        ok: false,
+        reason: 'unavailable',
+        message: 'Tautan YouTube tidak valid atau ID video tidak dikenali.'
+      }
+    }
+    const candidates = await searchYouTube(searchText, { limit: 6 }).catch(() => [])
+    const picked =
+      candidates.find((item) => !item.isLive && (item.durationSec === 0 || item.durationSec <= MAX_DURATION_SEC)) ||
+      candidates.find((item) => !item.isLive) ||
+      null
+    if (!picked) {
+      return {
+        ok: false,
+        reason: 'search_not_found',
+        query: searchText,
+        message: `Tidak ditemukan hasil video YouTube non-live untuk kata kunci "${searchText}".`
+      }
+    }
+    parsedUrl = extractYouTubeVideoId(picked.url)
+  }
+
+  if (!parsedUrl) {
+    return {
+      ok: false,
+      reason: 'unavailable',
+      message: 'Tautan YouTube tidak valid atau ID video tidak dikenali.'
+    }
+  }
+
+  const existingSession = reconcileActiveSession()
+  if (existingSession && existingSession.groupJid === groupJid) {
+    const canLazyQueue = !replaceCurrent && (existingSession.currentTrack || existingSession.loadingInitialTrack)
+    let track
+    try {
+      track = canLazyQueue
+        ? await resolveFastQueueTrackMeta(parsedUrl)
+        : await openStreamingYouTubeTrack(parsedUrl.canonicalUrl)
+    } catch (err) {
+      if (err instanceof ValidationRejectionError) {
+        return {
+          ok: false,
+          reason: err.reason,
+          message: err.message,
+          ...err.details
+        }
+      }
+      throw err
+    }
+
+    const session = reconcileActiveSession()
+    if (!session || session.groupJid !== groupJid) {
+      logger.warn(
+        `[PlayCall] Sesi berakhir sebelum audio dimulai (${JSON.stringify(existingSession?.call?.endReason || {})})`
+      )
+      track?.cleanup?.()
+      safeUnlink(track?.filePath)
+      return { ok: false, reason: 'call_ended' }
+    }
+
+    if (track.filePath) session.fileMap.set(track.filePath, track)
+    clearSessionIdleTimer(session)
+
+    if (replaceCurrent) {
+      for (const oldItem of session.queue) {
+        oldItem?.cleanup?.()
+        if (oldItem.filePath && oldItem.filePath !== session.currentTrack?.filePath) {
+          session.fileMap.delete(oldItem.filePath)
+          safeUnlink(oldItem.filePath)
+        }
+      }
+      session.queue = []
+      const prevPath = session.currentTrack?.filePath
+
+      if (session.loadingInitialTrack) {
+        session.pendingReplaceTrack?.cleanup?.()
+        if (session.pendingReplaceTrack?.filePath && session.pendingReplaceTrack.filePath !== track.filePath) {
+          session.fileMap.delete(session.pendingReplaceTrack.filePath)
+          safeUnlink(session.pendingReplaceTrack.filePath)
+        }
+        session.pendingReplaceTrack = track
+      } else {
+        session.replacingTrack = true
+        try {
+          session.lastRequestedUrl = track.url
+          startTrackPlayback(session, track)
+        } finally {
+          session.replacingTrack = false
+        }
+      }
+
+      if (prevPath && prevPath !== track.filePath) {
+        session.fileMap.delete(prevPath)
+        safeUnlink(prevPath)
+      }
+
+      return {
+        ok: true,
+        action: 'replaced',
+        callId: session.callId,
+        track
+      }
+    }
+
+    if (!session.currentTrack && !session.loadingInitialTrack) {
+      session.lastRequestedUrl = track.url
+      session.replacingTrack = true
+      try {
+        startTrackPlayback(session, track)
+      } finally {
+        session.replacingTrack = false
+      }
+      return {
+        ok: true,
+        action: 'playing_in_standby',
+        callId: session.callId,
+        track
+      }
+    }
+
+    session.queue.push(track)
+    return {
+      ok: true,
+      action: 'queued',
+      callId: session.callId,
+      position: session.queue.length + (session.loadingInitialTrack ? 1 : 0),
+      track
+    }
+  }
+
+  const startToken = Symbol('playcall_start')
+  pendingCallStart = {
+    token: startToken,
+    groupJid,
+    groupName: groupMetadata?.subject || groupJid,
+    startedAt: Date.now(),
+    aborted: false
+  }
+
+  // Warm audio stream and fetch group metadata concurrently BEFORE entering the Voice Chat
+  // so track info appears immediately and audio starts with zero silent connection wait.
+  const trackPromise = openStreamingYouTubeTrack(parsedUrl.canonicalUrl).then(
+    (track) => ({ ok: true, track }),
+    (err) => ({ ok: false, err })
+  )
+
+  try {
+    let [manager, resolvedMeta, trackOutcome] = await Promise.all([
+      ensureCallManager(sock),
+      withTimeout(sock.groupMetadata(groupJid), 4500, 'groupMetadata').catch(() => groupMetadata),
+      trackPromise,
+      pendingTeardownPromise ? pendingTeardownPromise.catch(() => {}) : Promise.resolve()
+    ])
+
+    if (pendingCallStart?.token !== startToken || pendingCallStart?.aborted) {
+      if (trackOutcome?.ok) {
+        trackOutcome.track?.cleanup?.()
+        safeUnlink(trackOutcome.track?.filePath)
+      }
+      return { ok: false, reason: 'aborted_by_user' }
+    }
+
+    if (!trackOutcome?.ok) {
+      const err = trackOutcome?.err
+      if (err instanceof ValidationRejectionError) {
+        return {
+          ok: false,
+          reason: err.reason,
+          message: err.message,
+          ...err.details
+        }
+      }
+      throw err || new Error('Gagal menyiapkan stream audio YouTube.')
+    }
+
+    const initialTrack = trackOutcome.track
+    const cleanupInitialTrack = () => {
+      initialTrack?.cleanup?.()
+      safeUnlink(initialTrack?.filePath)
+    }
+
+    if (!resolvedMeta) {
+      cleanupInitialTrack()
+      throw new Error('Gagal mengambil metadata grup terbaru untuk memulai Berbincang Grup.')
+    }
+    if (pendingCallStart?.token === startToken && resolvedMeta?.subject) {
+      pendingCallStart.groupName = resolvedMeta.subject
+    }
+
+    const postMetaConflict = getPlayCallConflict(groupJid)
+    if (postMetaConflict && pendingCallStart?.token !== startToken) {
+      cleanupInitialTrack()
+      return {
+        ok: false,
+        reason: 'busy_other_group',
+        activeGroupJid: postMetaConflict.activeGroupJid,
+        activeGroupName: postMetaConflict.activeGroupName
+      }
+    }
+
+    const participantTotal = Number(resolvedMeta.participants?.length || resolvedMeta.size || 0)
+    const requesterAliases = new Set(
+      store.getAllAliases(requestedByJid, requestedByAltJid)
+    )
+    if (requestedByJid) requesterAliases.add(requestedByJid)
+    if (requestedByAltJid) requesterAliases.add(requestedByAltJid)
+    if (requestedByJid && requestedByJid.endsWith('@s.whatsapp.net')) {
+      const mappedLid = await sock.signalRepository?.lidMapping?.getLIDForPN?.(requestedByJid).catch(() => null)
+      if (mappedLid) requesterAliases.add(mappedLid)
+      const storedLid = store.getLid?.(requestedByJid)
+      if (storedLid) requesterAliases.add(storedLid)
+    }
+
+    const remoteTargets = collectRemoteGroupTargets(sock, resolvedMeta, [...requesterAliases])
+    const observedVoiceChat = getObservedGroupVoiceChat(groupJid) || getObservedGroupVoiceHint(groupJid)
+
+    if (!observedVoiceChat) {
+      if (remoteTargets.length === 0) {
+        cleanupInitialTrack()
         return {
           ok: false,
           reason: 'no_remote_members'
@@ -1811,131 +2138,100 @@ export async function playYouTubeInGroupCall(
       }
 
       if (resolvedMeta.isCommunityAnnounce) {
-        safeUnlink(track.filePath)
+        cleanupInitialTrack()
         return {
           ok: false,
           reason: 'community_announce_not_supported'
         }
       }
-
-      if (primaryTargets[0]) {
-        await withTimeout(
-          Promise.resolve().then(async () => {
-            const devList = await getUSyncDevicesResilient(sock, [primaryTargets[0]], true, false).catch(() => [])
-            const assertList = devList.map((d) => d?.jid).filter(Boolean)
-            if (assertList.length > 0) {
-              await assertSessionsResilient(sock, assertList, false).catch(() => {})
-            }
-          }),
-          2500,
-          'prewarm'
-        ).catch(() => {})
-      }
-
-      const tryPlaceVoiceChat = async (targetSlice, phash = null) => {
-        pendingVoiceChatGroupJids.add(groupJid)
-        if (phash) pendingOfferPhashByGroup.set(groupJid, phash)
-        else pendingOfferPhashByGroup.delete(groupJid)
-        try {
-          return await manager.placeGroupCall(targetSlice, { group: groupJid })
-        } finally {
-          pendingVoiceChatGroupJids.delete(groupJid)
-          pendingOfferPhashByGroup.delete(groupJid)
-        }
-      }
-
-      try {
-        call = await tryPlaceVoiceChat(primaryTargets)
-      } catch (err) {
-        let lastErr = err
-        let lastMsg = err?.message || String(err)
-        let lastCode = lastMsg.match(/group offer rejected with error (\d+)/i)?.[1] || ''
-        let lastTargetCount = primaryTargets.length
-
-        if (lastCode === '412' || lastCode === '411') {
-          await new Promise((r) => setTimeout(r, 350))
-          const retryJoin = await tryJoinExistingGroupVoiceChat(manager, sock, groupJid)
-          manager = retryJoin.manager
-          if (retryJoin.call) {
-            call = retryJoin.call
-            actionMode = 'joined'
-          }
-        }
-
-        // If a multi-member offer hit 412 (e.g. a bystander device/privacy precondition failed),
-        // retry once targeting only the requester so the joinable group Voice Chat opens cleanly.
-        if (!call && lastCode === '412' && primaryTargets.length > 1) {
-          try {
-            lastTargetCount = 1
-            call = await tryPlaceVoiceChat([primaryTargets[0]])
-          } catch (retryErr) {
-            lastErr = retryErr
-            lastMsg = retryErr?.message || String(retryErr)
-            lastCode = lastMsg.match(/group offer rejected with error (\d+)/i)?.[1] || ''
-          }
-        }
-
-        // On large groups (>31 members) that still return 412, attach the group participant hash (phash)
-        // matching WhatsApp's large-group Voice Chat precondition and retry once with the single requester target.
-        if (!call && lastCode === '412' && participantTotal > 31) {
-          const groupPhash = await resolveGroupVoiceChatPhash(sock, groupJid, resolvedMeta).catch(() => null)
-          if (groupPhash) {
-            try {
-              lastTargetCount = 1
-              call = await tryPlaceVoiceChat([primaryTargets[0]], groupPhash)
-            } catch (phashErr) {
-              lastErr = phashErr
-              lastMsg = phashErr?.message || String(phashErr)
-              lastCode = lastMsg.match(/group offer rejected with error (\d+)/i)?.[1] || ''
-            }
-          }
-        }
-
-        if (!call) {
-          safeUnlink(track.filePath)
-          if (lastCode) {
-            return {
-              ok: false,
-              reason: 'offer_rejected',
-              code: lastCode,
-              targetCount: lastTargetCount,
-              participantTotal,
-              announce: Boolean(resolvedMeta.announce),
-              message: lastMsg
-            }
-          }
-          throw lastErr
-        }
-      }
     }
 
-    warmGroupCallSessions(sock, remoteTargets.slice(0, 20))
+    let joinResult
+    try {
+      joinResult = await joinGroupVoiceChat({
+        sock,
+        manager,
+        groupJid,
+        remoteTargets,
+        resolvedMeta,
+        resolvePhash: () => resolveGroupVoiceChatPhash(sock, groupJid, resolvedMeta)
+      })
+    } catch (err) {
+      cleanupInitialTrack()
+      const msg = err?.message || String(err)
+      const code = String(err?.code || msg.match(/(?:error|code)\s+(\d+)/i)?.[1] || '')
+      if (code) {
+        return {
+          ok: false,
+          reason: 'offer_rejected',
+          code,
+          targetCount: Math.min(31, remoteTargets.length),
+          participantTotal,
+          announce: Boolean(resolvedMeta.announce),
+          message: msg
+        }
+      }
+      throw err
+    }
 
-    const player = createAudioPlayer({ behaviors: { noSubscriber: 'pause' } })
-    const subscription = call.subscribe(player)
+    if (pendingCallStart?.token !== startToken || pendingCallStart?.aborted) {
+      cleanupInitialTrack()
+      await joinResult?.call?.hangup?.('user_stop').catch(() => {})
+      return { ok: false, reason: 'aborted_by_user' }
+    }
+
+    const call = joinResult.call
+    const actionMode = joinResult.actionMode || 'started'
 
     const session = {
       sock,
       groupJid,
       groupName: resolvedMeta?.subject || groupJid,
+      resolvedMeta,
+      remoteTargets,
       call,
       callId: call.id,
-      player,
-      subscription,
       startedAt: Date.now(),
       startedBy: requestedBy || '',
+      lastRequestedUrl: initialTrack.url || parsedUrl.canonicalUrl,
       muted: false,
+      explicitStop: false,
+      rejoinAttempts: 0,
+      rejoinInProgress: false,
       playbackStarted: false,
+      loadingInitialTrack: false,
+      pendingReplaceTrack: null,
       replacingTrack: false,
+      advancingQueue: false,
       idleTimer: null,
-      currentTrack: track,
-      currentResource: null,
+      warmedJids: new Set(),
+      warmingInProgress: false,
+      lastRekeyWarmAt: 0,
+      activeTrackCleanup: null,
+      currentTrack: null,
       queue: [],
-      fileMap: new Map([[track.filePath, track]])
+      fileMap: new Map()
     }
     activeSession = session
     attachCallLifecycle(session)
-    ensureSessionPlayback(session)
+
+    if (pendingCallStart?.token === startToken) {
+      pendingCallStart = null
+    }
+
+    if (activeSession !== session || session.call.status === CallStatus.Ended) {
+      logger.warn(`[PlayCall] Sesi berakhir sebelum audio dimulai (${JSON.stringify(session.call?.endReason || {})})`)
+      cleanupInitialTrack()
+      return { ok: false, reason: 'call_ended' }
+    }
+
+    if (initialTrack.filePath) session.fileMap.set(initialTrack.filePath, initialTrack)
+    session.replacingTrack = true
+    try {
+      startTrackPlayback(session, initialTrack)
+    } finally {
+      session.replacingTrack = false
+    }
 
     const participantsCount = Math.max(0, (resolvedMeta?.participants?.length || 1) - 1)
     return {
@@ -1943,7 +2239,7 @@ export async function playYouTubeInGroupCall(
       action: actionMode,
       callId: call.id,
       participantCount: participantsCount,
-      track
+      track: initialTrack
     }
   } finally {
     if (pendingCallStart?.token === startToken) {
@@ -1975,16 +2271,12 @@ export function skipGroupCallTrack(groupJid) {
   const skippedTitle = session.currentTrack.title || null
   const nextTrack = session.queue[0] || null
 
-  if (session.playbackStarted || session.call.status === CallStatus.Active || (session.call.participants?.length || 0) > 1) {
-    session.replacingTrack = true
-    try {
-      session.player.stop()
-      advanceSessionQueue(session)
-    } finally {
-      session.replacingTrack = false
-    }
-  } else {
-    advanceSessionQueue(session)
+  session.replacingTrack = true
+  try {
+    stopActiveTrackResources(session)
+    void advanceSessionQueue(session)
+  } finally {
+    session.replacingTrack = false
   }
 
   return {
@@ -1998,7 +2290,7 @@ export function skipGroupCallTrack(groupJid) {
 /**
  * Ends the active VoIP call for the given group and cleans up temporary audio files.
  */
-export function stopGroupCall(groupJid) {
+export async function stopGroupCall(groupJid, sock = null) {
   const conflict = getPlayCallConflict(groupJid)
   if (conflict) {
     return {
@@ -2009,18 +2301,65 @@ export function stopGroupCall(groupJid) {
     }
   }
   const session = reconcileActiveSession()
-  if (!session || session.groupJid !== groupJid) {
-    return { ok: false, reason: 'no_active_call' }
+  if (session && session.groupJid === groupJid) {
+    const elapsedSec = Math.floor((Date.now() - session.startedAt) / 1000)
+    const lastTitle = session.currentTrack?.title || null
+    teardownActiveSession('user_stop')
+    if (pendingTeardownPromise) {
+      await pendingTeardownPromise.catch(() => {})
+    }
+    return {
+      ok: true,
+      callId: session.callId,
+      elapsedSec,
+      lastTitle
+    }
   }
-  const elapsedSec = Math.floor((Date.now() - session.startedAt) / 1000)
-  const lastTitle = session.currentTrack?.title || null
-  teardownActiveSession('user_stop')
-  return {
-    ok: true,
-    callId: session.callId,
-    elapsedSec,
-    lastTitle
+
+  if (pendingCallStart && pendingCallStart.groupJid === groupJid) {
+    const elapsedSec = Math.floor((Date.now() - pendingCallStart.startedAt) / 1000)
+    pendingCallStart.aborted = true
+    pendingCallStart = null
+    const targetSock = sock || attachedSock
+    const observed = getObservedGroupVoiceChat(groupJid) || getObservedGroupVoiceHint(groupJid)
+    if (observed?.callId && observed?.creator && targetSock) {
+      await forceTerminateGroupCall(targetSock, {
+        callId: observed.callId,
+        callCreator: observed.creator,
+        reason: 'user_stop'
+      })
+      removeObservedCallById(observed.callId)
+    }
+    return {
+      ok: true,
+      abortedStart: true,
+      callId: observed?.callId || 'connecting',
+      elapsedSec,
+      lastTitle: 'Sedang menghubungkan'
+    }
   }
+
+  const targetSock = sock || attachedSock
+  const observed = getObservedGroupVoiceChat(groupJid) || getObservedGroupVoiceHint(groupJid)
+  if (observed?.callId && observed?.creator && targetSock) {
+    const sent = await forceTerminateGroupCall(targetSock, {
+      callId: observed.callId,
+      callCreator: observed.creator,
+      reason: 'user_stop'
+    })
+    removeObservedCallById(observed.callId)
+    if (sent) {
+      return {
+        ok: true,
+        forcedLeave: true,
+        callId: observed.callId,
+        elapsedSec: 0,
+        lastTitle: null
+      }
+    }
+  }
+
+  return { ok: false, reason: 'no_active_call' }
 }
 
 /**
@@ -2068,13 +2407,27 @@ export function getGroupCallStatus(groupJid) {
     return { active: false, sameGroup: false }
   }
   const status = session.call?.status ?? CallStatus.Offering
+  const stateLabel = session.loadingInitialTrack
+    ? 'Menyiapkan Audio'
+    : (session.playbackStarted && session.currentTrack && status !== CallStatus.Ended)
+      ? 'Berbincang Aktif (Memutar)'
+      : (!session.currentTrack && status === CallStatus.Active)
+        ? 'Standby (Siap Memutar)'
+        : (!session.currentTrack && session.standbyMode && status === CallStatus.Waiting)
+          ? 'Standby (Menunggu Anggota)'
+          : (CALL_STATE_LABELS[status] || `Status ${status}`)
+  const connectedParticipants = Array.isArray(session.call?.connectedParticipants)
+    ? session.call.connectedParticipants.length
+    : Array.isArray(session.call?.participants)
+      ? session.call.participants.length
+      : 0
   return {
     active: true,
     sameGroup: true,
     callId: session.callId,
     groupName: session.groupName,
-    stateLabel: CALL_STATE_LABELS[status] || `Status ${status}`,
-    connectedParticipants: session.call?.participants?.length || 0,
+    stateLabel,
+    connectedParticipants,
     muted: session.muted,
     elapsedSec: Math.floor((Date.now() - session.startedAt) / 1000),
     currentTrack: session.currentTrack,
@@ -2087,12 +2440,12 @@ export default {
   MAX_AUDIO_BYTES,
   extractYouTubeVideoId,
   formatDurationClock,
+  searchYouTube,
   bindVoiceChatObserver,
   getPlayCallConflict,
-  applyVoiceChatOfferTransform,
-  normalizeVoiceChatGroupAck,
-  buildRelayAnswerSdp,
+  openStreamingYouTubeTrack,
   resolveAndDownloadYouTubeAudio,
+  joinOrStandbyGroupCall,
   playYouTubeInGroupCall,
   skipGroupCallTrack,
   stopGroupCall,

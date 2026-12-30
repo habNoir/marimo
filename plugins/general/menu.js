@@ -8,13 +8,17 @@ import path from 'node:path'
 import {
   prepareWAMessageMedia,
   generateWAMessageFromContent
-} from '@rexxhayanasi/elaina-baileys'
+} from '@rexxhayanasidev/elaina-baileys'
 import {
   getSystemInfo,
   getTimeInfo,
   getConfig,
   getAudioDuration
 } from '../../utils/myfunction.js'
+import {
+  formatRoleLabel,
+  resolveEffectiveCommandRule
+} from '../../utils/accessManager.js'
 
 // Cache media buffers and pre-uploaded CDN tokens in RAM for instant menu responses.
 let cachedVideoBuffer = null
@@ -49,6 +53,7 @@ const handler = async (m, { conn, args, command, usedPrefix, plugins }) => {
   }
 
   const categoryMap = new Map()
+  const commandPluginMap = new Map()
   for (const cat of categories) {
     categoryMap.set(cat, [])
   }
@@ -65,6 +70,9 @@ const handler = async (m, { conn, args, command, usedPrefix, plugins }) => {
       const cmdList = Array.isArray(rawCmd) ? rawCmd : [rawCmd]
       const stringCmds = cmdList.filter((c) => typeof c === 'string')
       categoryMap.get(folderCategory).push(...stringCmds)
+      for (const sc of stringCmds) {
+        commandPluginMap.set(sc.toLowerCase(), fn)
+      }
     }
   }
 
@@ -90,7 +98,18 @@ const handler = async (m, { conn, args, command, usedPrefix, plugins }) => {
 
     const rows = cmds.length === 0
       ? ['Belum ada perintah pada kategori ini.']
-      : cmds.map((cmd) => `\`${usedPrefix}${cmd}\``)
+      : cmds.map((cmd) => {
+          const fn = commandPluginMap.get(cmd.toLowerCase())
+          const rule = resolveEffectiveCommandRule(cmd, fn)
+          const tags = []
+          if (rule && !rule.enabled) tags.push('Off')
+          else if (rule?.tier === 'premium' || (!rule && fn?.premium)) tags.push('Prem')
+          if (rule?.minRole && rule.minRole !== 'user' && rule.minRole !== 'premium') {
+            tags.push(formatRoleLabel(rule.minRole))
+          }
+          const badge = tags.length ? ` [${tags.join('/')}]` : ''
+          return `\`${usedPrefix}${cmd}\`${badge}`
+        })
 
     return await m.reply(box(`Menu ${catTitle}`, rows))
   }
@@ -100,9 +119,12 @@ const handler = async (m, { conn, args, command, usedPrefix, plugins }) => {
     ? `Multi (\`${config.prefix.list.join('`, `')}\`)`
     : `Tunggal (\`${config.prefix?.single || '!'}\`)`
 
+  const callerRole = formatRoleLabel(m.role || (m.isOwner ? 'owner' : (m.isPremium ? 'premium' : 'user')))
+
   const botBox = box(config.botName, [
     `Nama Bot : \`${config.botName}\``,
     `Versi : \`v${config.botVersion}\``,
+    `Akses Kamu : \`${callerRole}\``,
     `Prefix : ${prefixMode}`,
     `Aktif : \`${sys.uptime}\``,
     `Waktu : \`${time.timeString}\``,

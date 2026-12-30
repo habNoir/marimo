@@ -15,7 +15,8 @@ import {
   resolveIdentity,
   isProtectedTarget,
   resolveCommandTarget,
-  paginateList
+  paginateList,
+  formatRoleLabel
 } from '../../utils/accessManager.js'
 
 const PAGE_SIZE = 10
@@ -46,7 +47,11 @@ const LIST_FILTERS = {
   belum: { key: 'unregistered', label: 'Belum Terdaftar' },
   unregistered: { key: 'unregistered', label: 'Belum Terdaftar' },
   blacklist: { key: 'blacklist', label: 'Blacklist' },
-  banned: { key: 'blacklist', label: 'Blacklist' }
+  banned: { key: 'blacklist', label: 'Blacklist' },
+  premium: { key: 'premium', label: 'Premium' },
+  prem: { key: 'premium', label: 'Premium' },
+  role: { key: 'role', label: 'Role Khusus' },
+  staff: { key: 'role', label: 'Role Khusus' }
 }
 
 function buildTargetErrorReply(resolved, usedPrefix, command, subCmd) {
@@ -226,6 +231,8 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
       const refNum = globalIndexMap.get(u.jid) || 0
       const labelName = u.name || u.contactName || 'Tanpa Nama'
       const badges = [u.registered ? 'Terdaftar' : 'Belum Terdaftar']
+      if (u.role && u.role !== 'user') badges.push(`Role: ${formatRoleLabel(u.role)}`)
+      if (u.premium) badges.push(u.premiumUntil === -1 ? 'Premium: Permanen' : `Premium: ${formatRemaining(u.premiumUntil)}`)
       if (u.blacklist) badges.push(`Blacklist: ${formatRemaining(u.blacklist.expiresAt)}`)
 
       lines.push(`\`#${refNum}\` ${labelName}${u.username ? ` (\`@${u.username}\`)` : ''}${u.age ? ` (\`${u.age} th\`)` : ''}`)
@@ -277,7 +284,14 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     if (identity.lidJid && identity.lidJid !== identity.primaryJid) {
       lines.push(`- LID : \`${identity.lidJid}\``)
     }
-    lines.push(`- Peran : \`${isProtected ? 'Pemilik / Bot (Dilindungi)' : 'Pengguna'}\``)
+    const premInfo = store.getUserPremiumInfo(identity.primaryJid, identity.altJid)
+    const dbRole = store.getUserRole(identity.primaryJid, identity.altJid)
+    const roleLabel = isProtected ? 'Pemilik / Bot (Dilindungi)' : formatRoleLabel(dbRole)
+    const premLabel = premInfo.active
+      ? (premInfo.permanent ? 'Aktif (Permanen)' : `Aktif (${formatRemaining(premInfo.until)})`)
+      : 'Free'
+    lines.push(`- Peran : \`${roleLabel}\``)
+    lines.push(`- Tier : \`${premLabel}\``)
 
     lines.push('')
     lines.push('*Registrasi & Aktivitas:*')

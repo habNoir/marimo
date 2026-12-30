@@ -10,8 +10,14 @@ import {
   BufferJSON,
   useSqliteAuthState,
   jidNormalizedUser
-} from '@rexxhayanasi/elaina-baileys'
+} from '@rexxhayanasidev/elaina-baileys'
 import { canPersistAuthCreds, migrateLegacyAuthCreds } from './pairingGuard.js'
+import {
+  ensureSqliteIntegrity,
+  createHardenedSignalKeyStore,
+  validateAuthCredsIntegrity,
+  deepReviveAuthBuffers
+} from './sessionGuard.js'
 
 function serializeMessageJson(message) {
   return JSON.stringify(message, BufferJSON.replacer)
@@ -49,6 +55,7 @@ if (!fs.existsSync(DB_DIR)) {
 }
 
 const DB_PATH = path.join(DB_DIR, 'session.db')
+ensureSqliteIntegrity(DB_PATH)
 
 const db = new Database(DB_PATH)
 db.pragma('journal_mode = WAL')
@@ -162,8 +169,22 @@ db.exec(`
     muteReason TEXT,
     bypassRegister INTEGER NOT NULL DEFAULT 0,
     whitelisted INTEGER NOT NULL DEFAULT 0,
+    nsfwEnabled INTEGER NOT NULL DEFAULT 0,
     commandCount INTEGER NOT NULL DEFAULT 0,
     lastActiveAt INTEGER,
+    updatedAt INTEGER
+  );
+
+  CREATE TABLE IF NOT EXISTS command_rules (
+    command TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    tier TEXT NOT NULL DEFAULT 'free',
+    minRole TEXT NOT NULL DEFAULT 'user',
+    scope TEXT NOT NULL DEFAULT 'all',
+    allowedChats TEXT NOT NULL DEFAULT '[]',
+    deniedChats TEXT NOT NULL DEFAULT '[]',
+    allowedUsers TEXT NOT NULL DEFAULT '[]',
+    deniedUsers TEXT NOT NULL DEFAULT '[]',
     updatedAt INTEGER
   );
 
@@ -191,12 +212,20 @@ ensureTableColumn('users', 'lid', 'TEXT')
 ensureTableColumn('users', 'lastSeenAt', 'INTEGER')
 ensureTableColumn('users', 'commandCount', 'INTEGER NOT NULL DEFAULT 0')
 ensureTableColumn('users', 'updatedAt', 'INTEGER')
+ensureTableColumn('users', 'role', "TEXT NOT NULL DEFAULT 'user'")
+ensureTableColumn('users', 'premiumUntil', 'INTEGER NOT NULL DEFAULT 0')
+ensureTableColumn('users', 'premiumBy', 'TEXT')
+ensureTableColumn('users', 'premiumAt', 'INTEGER')
 
 ensureTableColumn('blacklist', 'altJid', 'TEXT')
 ensureTableColumn('blacklist', 'targetName', 'TEXT')
 ensureTableColumn('blacklist', 'blacklistedBy', 'TEXT')
 ensureTableColumn('blacklist', 'updatedAt', 'INTEGER')
 ensureTableColumn('chats', 'whitelisted', 'INTEGER NOT NULL DEFAULT 0')
+ensureTableColumn('chats', 'nsfwEnabled', 'INTEGER NOT NULL DEFAULT 0')
+ensureTableColumn('chats', 'reactModEnabled', 'INTEGER NOT NULL DEFAULT 0')
+ensureTableColumn('chats', 'reactDelEmoji', 'TEXT')
+ensureTableColumn('chats', 'reactKickEmoji', 'TEXT')
 
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_contacts_username ON contacts(username);
@@ -239,8 +268,18 @@ const stmts = {
     SELECT message FROM messages WHERE remoteJid = ? AND id = ? LIMIT 1
   `),
 
+  getMessageRecord: db.prepare(`
+    SELECT id, remoteJid, participant, fromMe, message, timestamp
+    FROM messages WHERE remoteJid = ? AND id = ? LIMIT 1
+  `),
+
   getMessageById: db.prepare(`
     SELECT message FROM messages WHERE id = ? LIMIT 1
+  `),
+
+  getMessageRecordById: db.prepare(`
+    SELECT id, remoteJid, participant, fromMe, message, timestamp
+    FROM messages WHERE id = ? LIMIT 1
   `),
 
   upsertGroup: db.prepare(`
@@ -303,6 +342,40 @@ const stmts = {
     WHERE jid = ?
   `),
   clearUserWarning: db.prepare(`UPDATE users SET warnedAt = NULL, updatedAt = ? WHERE jid = ?`),
+  setUserRole: db.prepare(`
+    INSERT INTO users (jid, pn, lid, name, age, registeredAt, warnedAt, lastSeenAt, commandCount, role, updatedAt)
+    VALUES (@jid, @pn, @lid, NULL, NULL, NULL, NULL, @now, 0, @role, @now)
+    ON CONFLICT(jid) DO UPDATE SET
+      pn = coalesce(excluded.pn, users.pn),
+      lid = coalesce(excluded.lid, users.lid),
+      role = excluded.role,
+      updatedAt = excluded.updatedAt
+  `),
+  setUserPremium: db.prepare(`
+    INSERT INTO users (jid, pn, lid, name, age, registeredAt, warnedAt, lastSeenAt, commandCount, premiumUntil, premiumBy, premiumAt, updatedAt)
+    VALUES (@jid, @pn, @lid, NULL, NULL, NULL, NULL, @now, 0, @premiumUntil, @premiumBy, @premiumAt, @now)
+    ON CONFLICT(jid) DO UPDATE SET
+      pn = coalesce(excluded.pn, users.pn),
+      lid = coalesce(excluded.lid, users.lid),
+      premiumUntil = excluded.premiumUntil,
+      premiumBy = excluded.premiumBy,
+      premiumAt = excluded.premiumAt,
+      updatedAt = excluded.updatedAt
+  `),
+  clearExpiredPremiums: db.prepare(`
+    UPDATE users SET premiumUntil = 0, premiumBy = NULL, premiumAt = NULL, updatedAt = ?
+    WHERE premiumUntil > 0 AND premiumUntil <= ?
+  `),
+  listPremiumUsers: db.prepare(`
+    SELECT * FROM users
+    WHERE premiumUntil = -1 OR premiumUntil > ?
+    ORDER BY (premiumUntil = -1) DESC, premiumUntil DESC
+  `),
+  listRoleUsers: db.prepare(`
+    SELECT * FROM users
+    WHERE lower(coalesce(role, 'user')) != 'user'
+    ORDER BY role ASC, coalesce(updatedAt, 0) DESC
+  `),
   getRegisteredUsersCount: db.prepare(`SELECT COUNT(*) as count FROM users WHERE registeredAt IS NOT NULL`),
   getUsersCount: db.prepare(`SELECT COUNT(*) as count FROM users WHERE registeredAt IS NOT NULL`),
   getTotalTrackedUsersCount: db.prepare(`SELECT COUNT(*) as count FROM users`),
@@ -381,6 +454,42 @@ const stmts = {
       whitelisted = excluded.whitelisted,
       updatedAt = excluded.updatedAt
   `),
+  getChatNsfw: db.prepare(`SELECT nsfwEnabled FROM chats WHERE jid = ? LIMIT 1`),
+  setChatNsfw: db.prepare(`
+    INSERT INTO chats (jid, type, nsfwEnabled, updatedAt)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(jid) DO UPDATE SET
+      nsfwEnabled = excluded.nsfwEnabled,
+      updatedAt = excluded.updatedAt
+  `),
+  getChatReactMod: db.prepare(`SELECT reactModEnabled, reactDelEmoji, reactKickEmoji FROM chats WHERE jid = ? LIMIT 1`),
+  setChatReactMod: db.prepare(`
+    INSERT INTO chats (jid, type, name, reactModEnabled, reactDelEmoji, reactKickEmoji, updatedAt)
+    VALUES (@jid, @type, @name, @enabled, @delEmoji, @kickEmoji, @now)
+    ON CONFLICT(jid) DO UPDATE SET
+      name = coalesce(excluded.name, chats.name),
+      reactModEnabled = excluded.reactModEnabled,
+      reactDelEmoji = coalesce(excluded.reactDelEmoji, chats.reactDelEmoji),
+      reactKickEmoji = coalesce(excluded.reactKickEmoji, chats.reactKickEmoji),
+      updatedAt = excluded.updatedAt
+  `),
+  upsertCommandRule: db.prepare(`
+    INSERT INTO command_rules (command, enabled, tier, minRole, scope, allowedChats, deniedChats, allowedUsers, deniedUsers, updatedAt)
+    VALUES (@command, @enabled, @tier, @minRole, @scope, @allowedChats, @deniedChats, @allowedUsers, @deniedUsers, @updatedAt)
+    ON CONFLICT(command) DO UPDATE SET
+      enabled = excluded.enabled,
+      tier = excluded.tier,
+      minRole = excluded.minRole,
+      scope = excluded.scope,
+      allowedChats = excluded.allowedChats,
+      deniedChats = excluded.deniedChats,
+      allowedUsers = excluded.allowedUsers,
+      deniedUsers = excluded.deniedUsers,
+      updatedAt = excluded.updatedAt
+  `),
+  getCommandRule: db.prepare(`SELECT * FROM command_rules WHERE command = ? LIMIT 1`),
+  deleteCommandRule: db.prepare(`DELETE FROM command_rules WHERE command = ?`),
+  listCommandRules: db.prepare(`SELECT * FROM command_rules ORDER BY command ASC`),
   clearExpiredChatMutes: db.prepare(`
     UPDATE chats SET muted = 0, mutedUntil = 0, muteReason = NULL, updatedAt = ?
     WHERE muted = 1 AND mutedUntil > 0 AND mutedUntil <= ?
@@ -508,17 +617,26 @@ function deleteGroupMetaRam(groupId) {
   groupMetaRamCache.delete(normId)
 }
 
-function setMessageRam(remoteJid, id, message) {
+function setMessageRam(remoteJid, id, message, meta = null) {
   if (!id || !message) return
   const normJid = remoteJid || ''
   const now = Date.now()
-  if (normJid) {
-    setBoundedEntry(messageRamCache, `${normJid}:${id}`, { message, ts: now }, MSG_RAM_MAX)
+  const record = {
+    id,
+    remoteJid: normJid,
+    participant: meta?.participant || null,
+    fromMe: Boolean(meta?.fromMe),
+    timestamp: Number(meta?.timestamp || Math.floor(now / 1000)),
+    message,
+    ts: now
   }
-  setBoundedEntry(messageByIdRamCache, id, { message, ts: now }, MSG_RAM_MAX)
+  if (normJid) {
+    setBoundedEntry(messageRamCache, `${normJid}:${id}`, record, MSG_RAM_MAX)
+  }
+  setBoundedEntry(messageByIdRamCache, id, record, MSG_RAM_MAX)
 }
 
-function getMessageRam(remoteJid, id) {
+function getMessageEntryRam(remoteJid, id) {
   if (!id) return undefined
   const key = `${remoteJid || ''}:${id}`
   const entry = messageRamCache.get(key)
@@ -527,10 +645,10 @@ function getMessageRam(remoteJid, id) {
     messageRamCache.delete(key)
     return undefined
   }
-  return entry.message
+  return entry
 }
 
-function getMessageByIdRam(id) {
+function getMessageEntryByIdRam(id) {
   if (!id) return undefined
   const entry = messageByIdRamCache.get(id)
   if (!entry) return undefined
@@ -538,7 +656,15 @@ function getMessageByIdRam(id) {
     messageByIdRamCache.delete(id)
     return undefined
   }
-  return entry.message
+  return entry
+}
+
+function getMessageRam(remoteJid, id) {
+  return getMessageEntryRam(remoteJid, id)?.message
+}
+
+function getMessageByIdRam(id) {
+  return getMessageEntryByIdRam(id)?.message
 }
 
 const MSG_FLUSH_INTERVAL_MS = 1500
@@ -570,7 +696,7 @@ function flushPendingMessages() {
 
 function queueMessagePersist(remoteJid, id, message, { participant = null, fromMe = false, timestamp = Math.floor(Date.now() / 1000) } = {}) {
   if (!remoteJid || !id || !message) return
-  setMessageRam(remoteJid, id, message)
+  setMessageRam(remoteJid, id, message, { participant, fromMe, timestamp })
   pendingMessageWrites.set(`${remoteJid}:${id}`, {
     id,
     remoteJid,
@@ -606,6 +732,248 @@ export const msgRetryCounterCache = {
   },
   del: (key) => msgRetryMap.delete(key),
   flushAll: () => msgRetryMap.clear()
+}
+
+const USER_DEVICES_CACHE_MAX = 10_000
+const USER_DEVICES_CACHE_TTL_MS = 6 * 60 * 60 * 1000
+const USER_DEVICES_HYDRATE_LIMIT = 5_000
+const userDevicesCachePruners = []
+
+/**
+ * Creates a bounded LRU+TTL userDevicesCache hydrated from persisted signal_keys device-list rows.
+ */
+export function createHydratedUserDevicesCache() {
+  const cache = new Map()
+
+  const get = (key) => {
+    if (!key) return undefined
+    const entry = cache.get(key)
+    if (!entry) return undefined
+    if (Date.now() > entry.expiresAt) {
+      cache.delete(key)
+      return undefined
+    }
+    cache.delete(key)
+    cache.set(key, entry)
+    return entry.value
+  }
+
+  const set = (key, val) => {
+    if (!key || val === undefined) return
+    if (cache.has(key)) {
+      cache.delete(key)
+    } else if (cache.size >= USER_DEVICES_CACHE_MAX) {
+      const oldestKey = cache.keys().next().value
+      cache.delete(oldestKey)
+    }
+    cache.set(key, {
+      value: val,
+      expiresAt: Date.now() + USER_DEVICES_CACHE_TTL_MS
+    })
+  }
+
+  const del = (key) => cache.delete(key)
+  const flushAll = () => cache.clear()
+
+  userDevicesCachePruners.push((now) => {
+    for (const [k, v] of cache.entries()) {
+      if (now > v.expiresAt) cache.delete(k)
+    }
+  })
+
+  try {
+    const hasSignalKeys = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'signal_keys' LIMIT 1")
+      .get()
+
+    if (hasSignalKeys) {
+      const lidSet = new Set()
+      const pnSet = new Set()
+      for (const mapping of db.prepare('SELECT lid, pn FROM lid_mappings').all()) {
+        const normLid = normalizeJidSafe(mapping?.lid)
+        const normPn = normalizeJidSafe(mapping?.pn)
+        if (normLid) lidSet.add(normLid)
+        if (normPn) pnSet.add(normPn)
+      }
+
+      const rows = db
+        .prepare("SELECT id, value FROM signal_keys WHERE type = 'device-list' ORDER BY rowid DESC LIMIT ?")
+        .all(USER_DEVICES_HYDRATE_LIMIT)
+
+      for (let i = rows.length - 1; i >= 0; i--) {
+        const row = rows[i]
+        const user = String(row?.id || '').trim()
+        if (!user) continue
+
+        const server = lidSet.has(`${user}@lid`)
+          ? 'lid'
+          : pnSet.has(`${user}@s.whatsapp.net`)
+            ? 's.whatsapp.net'
+            : null
+        if (!server) continue
+
+        let parsed
+        try {
+          parsed = JSON.parse(row.value)
+        } catch {
+          continue
+        }
+        if (!Array.isArray(parsed) || parsed.length === 0) continue
+
+        const devices = []
+        for (const rawDev of parsed) {
+          const devNum = typeof rawDev === 'object' && rawDev !== null ? Number(rawDev.device) : Number(rawDev)
+          if (Number.isInteger(devNum) && devNum >= 0) {
+            devices.push({ user, server, device: devNum })
+          }
+        }
+        if (devices.length > 0) {
+          set(user, devices)
+        }
+      }
+    }
+  } catch {}
+
+  return { get, set, del, flushAll }
+}
+
+export const userDevicesCache = createHydratedUserDevicesCache()
+
+const CHAT_NSFW_RAM_MAX = 5000
+const chatNsfwRamCache = new Map()
+
+/**
+ * Checks whether NSFW commands are enabled for a chat JID, using RAM cache backed by SQLite.
+ */
+export function isChatNsfwEnabled(chatJid) {
+  const normJid = normalizeJidSafe(chatJid)
+  if (!normJid) return false
+  if (chatNsfwRamCache.has(normJid)) {
+    return chatNsfwRamCache.get(normJid)
+  }
+  const row = stmts.getChatNsfw.get(normJid)
+  const enabled = Boolean(row?.nsfwEnabled)
+  setBoundedEntry(chatNsfwRamCache, normJid, enabled, CHAT_NSFW_RAM_MAX)
+  return enabled
+}
+
+/**
+ * Persists and caches the per-chat NSFW toggle state in SQLite and RAM.
+ */
+export function setChatNsfw(chatJid, enabled) {
+  const normJid = normalizeJidSafe(chatJid)
+  if (!normJid) return false
+  const flag = Boolean(enabled)
+  const type = normJid.endsWith('@g.us') ? 'group' : 'private'
+  stmts.setChatNsfw.run(normJid, type, flag ? 1 : 0, Date.now())
+  setBoundedEntry(chatNsfwRamCache, normJid, flag, CHAT_NSFW_RAM_MAX)
+  return flag
+}
+
+// Fast O(1) RAM caches for per-command policy rules and per-chat reaction moderation.
+const DEFAULT_REACT_DEL_EMOJIS = ['🗑️', '🗑', '❌']
+const DEFAULT_REACT_KICK_EMOJIS = ['👢', '🚫']
+const VALID_ROLES = new Set(['user', 'mod', 'admin'])
+const VALID_TIERS = new Set(['free', 'premium'])
+const VALID_MIN_ROLES = new Set(['user', 'premium', 'mod', 'admin', 'owner'])
+const VALID_SCOPES = new Set(['all', 'group', 'private'])
+
+function safeJsonStringArray(raw) {
+  if (Array.isArray(raw)) return [...new Set(raw.map((v) => String(v || '').trim()).filter(Boolean))]
+  if (!raw || typeof raw !== 'string') return []
+  try {
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? [...new Set(parsed.map((v) => String(v || '').trim()).filter(Boolean))] : []
+  } catch {
+    return []
+  }
+}
+
+function hydrateCommandRuleRow(row) {
+  if (!row) return null
+  return {
+    command: String(row.command || '').toLowerCase(),
+    enabled: Boolean(row.enabled !== 0),
+    tier: VALID_TIERS.has(String(row.tier || '').toLowerCase()) ? String(row.tier).toLowerCase() : 'free',
+    minRole: VALID_MIN_ROLES.has(String(row.minRole || '').toLowerCase()) ? String(row.minRole).toLowerCase() : 'user',
+    scope: VALID_SCOPES.has(String(row.scope || '').toLowerCase()) ? String(row.scope).toLowerCase() : 'all',
+    allowedChats: safeJsonStringArray(row.allowedChats),
+    deniedChats: safeJsonStringArray(row.deniedChats),
+    allowedUsers: safeJsonStringArray(row.allowedUsers),
+    deniedUsers: safeJsonStringArray(row.deniedUsers),
+    updatedAt: Number(row.updatedAt || 0)
+  }
+}
+
+const commandRulesRamCache = new Map()
+try {
+  for (const row of stmts.listCommandRules.all()) {
+    const hydrated = hydrateCommandRuleRow(row)
+    if (hydrated?.command) commandRulesRamCache.set(hydrated.command, hydrated)
+  }
+} catch {}
+
+const CHAT_REACT_RAM_MAX = 2000
+const chatReactModRamCache = new Map()
+
+function parseEmojiList(raw, fallback) {
+  if (!raw || typeof raw !== 'string') return [...fallback]
+  const items = raw
+    .split(/[,\s|]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  return items.length > 0 ? [...new Set(items)] : [...fallback]
+}
+
+export function getChatReactMod(chatJid) {
+  const normJid = normalizeJidSafe(chatJid)
+  if (!normJid) {
+    return {
+      enabled: false,
+      delEmojis: [...DEFAULT_REACT_DEL_EMOJIS],
+      kickEmojis: [...DEFAULT_REACT_KICK_EMOJIS]
+    }
+  }
+  if (chatReactModRamCache.has(normJid)) {
+    return chatReactModRamCache.get(normJid)
+  }
+  const row = stmts.getChatReactMod.get(normJid)
+  const cfg = {
+    enabled: Boolean(row?.reactModEnabled === 1),
+    delEmojis: parseEmojiList(row?.reactDelEmoji, DEFAULT_REACT_DEL_EMOJIS),
+    kickEmojis: parseEmojiList(row?.reactKickEmoji, DEFAULT_REACT_KICK_EMOJIS)
+  }
+  setBoundedEntry(chatReactModRamCache, normJid, cfg, CHAT_REACT_RAM_MAX)
+  return cfg
+}
+
+export function setChatReactMod(chatJid, { enabled, delEmoji = null, kickEmoji = null, name = null } = {}) {
+  const normJid = normalizeJidSafe(chatJid)
+  if (!normJid) return null
+  const prev = getChatReactMod(normJid)
+  const nextEnabled = enabled === undefined ? prev.enabled : Boolean(enabled)
+  const nextDelRaw = delEmoji !== null && delEmoji !== undefined ? String(delEmoji).trim() : null
+  const nextKickRaw = kickEmoji !== null && kickEmoji !== undefined ? String(kickEmoji).trim() : null
+  const type = normJid.endsWith('@g.us') ? 'group' : 'private'
+
+  stmts.setChatReactMod.run({
+    jid: normJid,
+    type,
+    name: name || null,
+    enabled: nextEnabled ? 1 : 0,
+    delEmoji: nextDelRaw,
+    kickEmoji: nextKickRaw,
+    now: Date.now()
+  })
+
+  const freshRow = stmts.getChatReactMod.get(normJid)
+  const cfg = {
+    enabled: Boolean(freshRow?.reactModEnabled === 1),
+    delEmojis: parseEmojiList(freshRow?.reactDelEmoji, DEFAULT_REACT_DEL_EMOJIS),
+    kickEmojis: parseEmojiList(freshRow?.reactKickEmoji, DEFAULT_REACT_KICK_EMOJIS)
+  }
+  setBoundedEntry(chatReactModRamCache, normJid, cfg, CHAT_REACT_RAM_MAX)
+  return cfg
 }
 
 // RAM + SQLite deduplication prevents replay of already-executed commands after reconnects.
@@ -750,26 +1118,41 @@ function findBlacklistRowByAliases(aliases) {
 export const store = {
   db,
   msgRetryCounterCache,
+  userDevicesCache,
+  isChatNsfwEnabled,
+  setChatNsfw,
+  getChatReactMod,
+  setChatReactMod,
   isMessageProcessed,
   markMessageProcessed,
   pruneProcessedMessages,
 
   getAuthState: async () => {
     const auth = await useSqliteAuthState({ database: db })
+    if (auth.state?.creds) {
+      deepReviveAuthBuffers(auth.state.creds)
+    }
     if (migrateLegacyAuthCreds(auth.state.creds)) {
       try {
         await auth.saveCreds()
       } catch {}
     }
+    const hardenedStore = createHardenedSignalKeyStore(db, auth.state.keys)
+    auth.state.keys = hardenedStore
+
     const rawSaveCreds = auth.saveCreds
+    let credsLock = Promise.resolve()
     return {
       ...auth,
+      hardenedStore,
       saveCreds: async () => {
-        // Never persist incomplete mid-pairing credentials (me.id without account).
-        if (!canPersistAuthCreds(auth.state.creds)) {
+        // Never persist incomplete mid-pairing or structurally corrupted credentials.
+        if (!canPersistAuthCreds(auth.state.creds) || !validateAuthCredsIntegrity(auth.state.creds)) {
           return
         }
-        return await rawSaveCreds()
+        const task = credsLock.then(() => rawSaveCreds(), () => rawSaveCreds())
+        credsLock = task.catch(() => {})
+        return await task
       }
     }
   },
@@ -993,6 +1376,45 @@ export const store = {
     }
   },
 
+  getMessageRecord: (remoteJid, id) => {
+    if (!id) return null
+    const ramHit = getMessageEntryRam(remoteJid, id) || getMessageEntryByIdRam(id)
+    if (ramHit) {
+      return {
+        id: ramHit.id,
+        remoteJid: ramHit.remoteJid || remoteJid || '',
+        participant: ramHit.participant || null,
+        fromMe: Boolean(ramHit.fromMe),
+        timestamp: ramHit.timestamp || 0,
+        message: ramHit.message
+      }
+    }
+    try {
+      const row =
+        (remoteJid ? stmts.getMessageRecord.get(remoteJid, id) : null) ||
+        stmts.getMessageRecordById.get(id)
+      if (!row) return null
+      const msg = deserializeMessageJson(row.message)
+      if (msg) {
+        setMessageRam(row.remoteJid, row.id, msg, {
+          participant: row.participant,
+          fromMe: Boolean(row.fromMe),
+          timestamp: row.timestamp
+        })
+      }
+      return {
+        id: row.id,
+        remoteJid: row.remoteJid,
+        participant: row.participant || null,
+        fromMe: Boolean(row.fromMe),
+        timestamp: Number(row.timestamp || 0),
+        message: msg || null
+      }
+    } catch {
+      return null
+    }
+  },
+
   saveLidMapping: (lid, pn) => {
     return saveLidPairInternal(lid, pn, Date.now())
   },
@@ -1108,12 +1530,30 @@ export const store = {
     for (const [k, v] of messageByIdRamCache.entries()) {
       if (now - v.ts > MSG_RAM_TTL_MS) messageByIdRamCache.delete(k)
     }
+    for (const prune of userDevicesCachePruners) {
+      prune(now)
+    }
   },
 
   checkpointWal: () => {
     try {
       db.pragma('wal_checkpoint(PASSIVE)')
     } catch {}
+  },
+
+  backupSessionSnapshot: async () => {
+    try {
+      const credsRow = db.prepare('SELECT value FROM creds LIMIT 1').get()
+      if (!credsRow?.value) return false
+      const parsed = JSON.parse(credsRow.value)
+      if (!parsed?.me?.id || !parsed?.registered) return false
+      db.pragma('wal_checkpoint(PASSIVE)')
+      const backupPath = `${DB_PATH}.bak`
+      await db.backup(backupPath)
+      return true
+    } catch {
+      return false
+    }
   },
 
   getGroupSubject: (groupId) => {
@@ -1262,6 +1702,221 @@ export const store = {
     return true
   },
 
+  setUserRole: (jid, role = 'user', extra = {}) => {
+    if (!jid) return null
+    const cleanRole = String(role || 'user').trim().toLowerCase()
+    const finalRole = VALID_ROLES.has(cleanRole) ? cleanRole : 'user'
+    const now = Date.now()
+    const extraAlt = extra?.altJid || (extra?.pn && extra.pn !== jid ? extra.pn : extra?.lid) || null
+    if (extra?.pn && extra?.lid) saveLidPairInternal(extra.lid, extra.pn, now)
+    const aliases = collectIdentityAliases(jid, extraAlt)
+    const { pn, lid } = splitPnLidFromAliases(aliases, extra?.pn, extra?.lid)
+    const existing = findUserRowByAliases(aliases)
+    const canonicalJid = existing?.jid || pn || normalizeJidSafe(jid)
+
+    stmts.setUserRole.run({
+      jid: canonicalJid,
+      pn: pn || existing?.pn || null,
+      lid: lid || existing?.lid || null,
+      role: finalRole,
+      now
+    })
+    return stmts.getUser.get(canonicalJid) || null
+  },
+
+  getUserRole: (jid, extraAlt = null) => {
+    const user = store.getUser(jid, extraAlt)
+    const r = String(user?.role || 'user').toLowerCase()
+    return VALID_ROLES.has(r) ? r : 'user'
+  },
+
+  listRoleUsers: (roleFilter = 'all') => {
+    const rows = stmts.listRoleUsers.all()
+    const clean = String(roleFilter || 'all').toLowerCase()
+    const filtered = clean === 'all' ? rows : rows.filter((r) => String(r.role || '').toLowerCase() === clean)
+    return filtered.map((u) => {
+      const aliases = collectIdentityAliases(u.jid, u.lid || u.pn)
+      const { pn, lid } = splitPnLidFromAliases(aliases, u.pn, u.lid)
+      return {
+        jid: u.jid,
+        pn: pn || (u.jid.endsWith('@s.whatsapp.net') ? u.jid : null),
+        lid: lid || (u.jid.endsWith('@lid') ? u.jid : null),
+        name: u.name || store.getName(u.jid, pn || lid),
+        role: String(u.role || 'user').toLowerCase(),
+        updatedAt: u.updatedAt || 0
+      }
+    })
+  },
+
+  setUserPremium: (jid, { durationMs = 0, permanent = false, by = null, altJid = null, pn = null, lid = null } = {}) => {
+    if (!jid) return null
+    const now = Date.now()
+    if (altJid) saveLidPairInternal(jid, altJid, now)
+    if (pn && lid) saveLidPairInternal(lid, pn, now)
+    const aliases = collectIdentityAliases(jid, altJid)
+    const split = splitPnLidFromAliases(aliases, pn, lid)
+    const existing = findUserRowByAliases(aliases)
+    const canonicalJid = existing?.jid || split.pn || normalizeJidSafe(jid)
+
+    let premiumUntil = -1
+    if (!permanent && durationMs > 0) {
+      const base = existing?.premiumUntil > now ? existing.premiumUntil : now
+      premiumUntil = base + durationMs
+    }
+
+    stmts.setUserPremium.run({
+      jid: canonicalJid,
+      pn: split.pn || existing?.pn || null,
+      lid: split.lid || existing?.lid || null,
+      premiumUntil,
+      premiumBy: by || existing?.premiumBy || null,
+      premiumAt: now,
+      now
+    })
+    return stmts.getUser.get(canonicalJid) || null
+  },
+
+  removeUserPremium: (jid, extraAlt = null) => {
+    if (!jid) return { removed: false, user: null }
+    const aliases = collectIdentityAliases(jid, extraAlt)
+    const existing = findUserRowByAliases(aliases)
+    if (!existing || (!existing.premiumUntil || existing.premiumUntil === 0)) {
+      return { removed: false, user: existing || null }
+    }
+    const now = Date.now()
+    stmts.setUserPremium.run({
+      jid: existing.jid,
+      pn: existing.pn || null,
+      lid: existing.lid || null,
+      premiumUntil: 0,
+      premiumBy: null,
+      premiumAt: null,
+      now
+    })
+    return { removed: true, user: stmts.getUser.get(existing.jid) || existing }
+  },
+
+  getUserPremiumInfo: (jid, extraAlt = null) => {
+    const user = store.getUser(jid, extraAlt)
+    if (!user) return { active: false, permanent: false, until: 0, remainingMs: 0, by: null, at: 0 }
+    const until = Number(user.premiumUntil || 0)
+    if (until === -1) {
+      return { active: true, permanent: true, until: -1, remainingMs: Infinity, by: user.premiumBy || null, at: user.premiumAt || 0 }
+    }
+    const now = Date.now()
+    if (until > now) {
+      return { active: true, permanent: false, until, remainingMs: until - now, by: user.premiumBy || null, at: user.premiumAt || 0 }
+    }
+    if (until > 0 && until <= now) {
+      stmts.clearExpiredPremiums.run(now, now)
+    }
+    return { active: false, permanent: false, until: 0, remainingMs: 0, by: null, at: 0 }
+  },
+
+  isUserPremium: (jid, extraAlt = null) => {
+    return store.getUserPremiumInfo(jid, extraAlt).active
+  },
+
+  listPremiumUsers: () => {
+    const now = Date.now()
+    stmts.clearExpiredPremiums.run(now, now)
+    return stmts.listPremiumUsers.all(now).map((u) => {
+      const aliases = collectIdentityAliases(u.jid, u.lid || u.pn)
+      const { pn, lid } = splitPnLidFromAliases(aliases, u.pn, u.lid)
+      const until = Number(u.premiumUntil || 0)
+      return {
+        jid: u.jid,
+        pn: pn || (u.jid.endsWith('@s.whatsapp.net') ? u.jid : null),
+        lid: lid || (u.jid.endsWith('@lid') ? u.jid : null),
+        name: u.name || store.getName(u.jid, pn || lid),
+        role: String(u.role || 'user').toLowerCase(),
+        permanent: until === -1,
+        premiumUntil: until,
+        remainingMs: until === -1 ? Infinity : Math.max(0, until - now),
+        premiumBy: u.premiumBy || null,
+        premiumAt: u.premiumAt || 0
+      }
+    })
+  },
+
+  pruneExpiredPremiums: () => {
+    const now = Date.now()
+    return stmts.clearExpiredPremiums.run(now, now).changes
+  },
+
+  getCommandRule: (command) => {
+    const key = String(command || '').trim().toLowerCase()
+    if (!key) return null
+    return commandRulesRamCache.get(key) || null
+  },
+
+  setCommandRule: (command, patch = {}) => {
+    const key = String(command || '').trim().toLowerCase()
+    if (!key) return null
+    const prev = commandRulesRamCache.get(key) || {
+      command: key,
+      enabled: true,
+      tier: 'free',
+      minRole: 'user',
+      scope: 'all',
+      allowedChats: [],
+      deniedChats: [],
+      allowedUsers: [],
+      deniedUsers: [],
+      updatedAt: 0
+    }
+
+    const nextTier = patch.tier !== undefined && VALID_TIERS.has(String(patch.tier).toLowerCase())
+      ? String(patch.tier).toLowerCase()
+      : prev.tier
+    const nextMinRole = patch.minRole !== undefined && VALID_MIN_ROLES.has(String(patch.minRole).toLowerCase())
+      ? String(patch.minRole).toLowerCase()
+      : prev.minRole
+    const nextScope = patch.scope !== undefined && VALID_SCOPES.has(String(patch.scope).toLowerCase())
+      ? String(patch.scope).toLowerCase()
+      : prev.scope
+
+    const merged = {
+      command: key,
+      enabled: patch.enabled === undefined ? prev.enabled : Boolean(patch.enabled),
+      tier: nextTier,
+      minRole: nextMinRole,
+      scope: nextScope,
+      allowedChats: patch.allowedChats !== undefined ? safeJsonStringArray(patch.allowedChats) : prev.allowedChats,
+      deniedChats: patch.deniedChats !== undefined ? safeJsonStringArray(patch.deniedChats) : prev.deniedChats,
+      allowedUsers: patch.allowedUsers !== undefined ? safeJsonStringArray(patch.allowedUsers) : prev.allowedUsers,
+      deniedUsers: patch.deniedUsers !== undefined ? safeJsonStringArray(patch.deniedUsers) : prev.deniedUsers,
+      updatedAt: Date.now()
+    }
+
+    stmts.upsertCommandRule.run({
+      command: merged.command,
+      enabled: merged.enabled ? 1 : 0,
+      tier: merged.tier,
+      minRole: merged.minRole,
+      scope: merged.scope,
+      allowedChats: JSON.stringify(merged.allowedChats),
+      deniedChats: JSON.stringify(merged.deniedChats),
+      allowedUsers: JSON.stringify(merged.allowedUsers),
+      deniedUsers: JSON.stringify(merged.deniedUsers),
+      updatedAt: merged.updatedAt
+    })
+    commandRulesRamCache.set(key, merged)
+    return merged
+  },
+
+  deleteCommandRule: (command) => {
+    const key = String(command || '').trim().toLowerCase()
+    if (!key) return false
+    const res = stmts.deleteCommandRule.run(key)
+    commandRulesRamCache.delete(key)
+    return res.changes > 0
+  },
+
+  listCommandRules: () => {
+    return [...commandRulesRamCache.values()].sort((a, b) => a.command.localeCompare(b.command))
+  },
+
   listUsers: ({ filter = 'all', search = '' } = {}) => {
     const now = Date.now()
     stmts.deleteExpiredBlacklists.run(now)
@@ -1288,6 +1943,9 @@ export const store = {
         warnedAt: u.warnedAt || null,
         lastSeenAt: u.lastSeenAt || null,
         commandCount: Number(u.commandCount || 0),
+        role: String(u.role || 'user').toLowerCase(),
+        premium: Number(u.premiumUntil || 0) === -1 || Number(u.premiumUntil || 0) > now,
+        premiumUntil: Number(u.premiumUntil || 0),
         blacklist: ban || null
       }
       byCanonical.set(u.jid, entry)
@@ -1318,6 +1976,9 @@ export const store = {
           warnedAt: null,
           lastSeenAt: ban.blacklistedAt || null,
           commandCount: 0,
+          role: 'user',
+          premium: false,
+          premiumUntil: 0,
           blacklist: ban
         })
       }
@@ -1331,6 +1992,10 @@ export const store = {
       list = list.filter((u) => !u.registered)
     } else if (cleanFilter === 'blacklist' || cleanFilter === 'banned') {
       list = list.filter((u) => Boolean(u.blacklist))
+    } else if (cleanFilter === 'premium' || cleanFilter === 'prem') {
+      list = list.filter((u) => u.premium)
+    } else if (cleanFilter === 'role' || cleanFilter === 'staff' || cleanFilter === 'mod' || cleanFilter === 'admin') {
+      list = list.filter((u) => u.role && u.role !== 'user')
     }
 
     const q = String(search || '').trim().toLowerCase().replace(/^@+/, '')
@@ -1583,6 +2248,8 @@ export const store = {
         muteReason: c.muteReason || null,
         bypassRegister: Boolean(c.bypassRegister === 1),
         whitelisted: Boolean(c.whitelisted === 1),
+        nsfwEnabled: Boolean(c.nsfwEnabled === 1),
+        reactModEnabled: Boolean(c.reactModEnabled === 1),
         defaultBlacklisted: false,
         commandCount: Number(c.commandCount || 0),
         lastActiveAt: c.lastActiveAt || c.updatedAt || 0,
@@ -1614,6 +2281,7 @@ export const store = {
           muteReason: null,
           bypassRegister: false,
           whitelisted: false,
+          nsfwEnabled: false,
           defaultBlacklisted: false,
           commandCount: 0,
           lastActiveAt: g.updatedAt || 0,
@@ -1639,6 +2307,7 @@ export const store = {
           muteReason: null,
           bypassRegister: false,
           whitelisted: false,
+          nsfwEnabled: false,
           defaultBlacklisted: false,
           commandCount: 0,
           lastActiveAt: ban.blacklistedAt || 0,
@@ -1680,6 +2349,8 @@ export const store = {
       list = list.filter((c) => c.muted)
     } else if (cleanFilter === 'bebas' || cleanFilter === 'bypass') {
       list = list.filter((c) => c.bypassRegister)
+    } else if (cleanFilter === 'nsfw') {
+      list = list.filter((c) => c.nsfwEnabled)
     }
 
     const q = String(search || '').trim().toLowerCase()
@@ -1710,7 +2381,8 @@ export const store = {
       defaultBlacklisted,
       whitelistedGroups,
       muted: all.filter((c) => c.muted).length,
-      bypassRegister: all.filter((c) => c.bypassRegister).length
+      bypassRegister: all.filter((c) => c.bypassRegister).length,
+      nsfw: all.filter((c) => c.nsfwEnabled).length
     }
   },
 
@@ -1718,7 +2390,8 @@ export const store = {
     const now = Date.now()
     const bl = stmts.deleteExpiredBlacklists.run(now).changes
     const mutes = stmts.clearExpiredChatMutes.run(now, now).changes
-    return { expiredBlacklists: bl, expiredMutes: mutes }
+    const premiums = stmts.clearExpiredPremiums.run(now, now).changes
+    return { expiredBlacklists: bl, expiredMutes: mutes, expiredPremiums: premiums }
   },
 
   getContactsCount: () => {

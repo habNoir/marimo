@@ -4,7 +4,7 @@
  */
 
 import fs from 'node:fs'
-import { jidNormalizedUser, areJidsSameUser } from '@rexxhayanasi/elaina-baileys'
+import { jidNormalizedUser, areJidsSameUser } from '@rexxhayanasidev/elaina-baileys'
 import store from './store.js'
 import logger from './logger.js'
 import { getConfig, invalidateConfigCache, safeFetch } from './myfunction.js'

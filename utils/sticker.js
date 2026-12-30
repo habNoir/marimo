@@ -9,10 +9,25 @@ import os from 'node:os'
 import crypto from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import sharp from 'sharp'
-import webp from 'node-webpmux'
 import ffmpegPath from 'ffmpeg-static'
 import { getConfig } from './myfunction.js'
+
+let sharpPromise = null
+let webpPromise = null
+
+async function getSharp() {
+  if (!sharpPromise) {
+    sharpPromise = import('sharp').then((m) => m.default)
+  }
+  return await sharpPromise
+}
+
+async function getWebp() {
+  if (!webpPromise) {
+    webpPromise = import('node-webpmux').then((m) => m.default)
+  }
+  return await webpPromise
+}
 
 const execFileAsync = promisify(execFile)
 const FFMPEG_BIN = process.env.FFMPEG_PATH || ffmpegPath || 'ffmpeg'
@@ -26,6 +41,7 @@ const EXIF_OVERHEAD_RESERVE = 1536
  * Converts a static image buffer into a 512x512 WebP under WhatsApp's 500 KB static cap.
  */
 export async function imageToWebp(mediaBuffer) {
+  const sharp = await getSharp()
   const pipeline = () =>
     sharp(mediaBuffer).resize(512, 512, {
       fit: 'contain',
@@ -600,6 +616,7 @@ export async function addExif(webpBuffer, packname, author, emojis = ['✨']) {
     return vp8xInjected
   }
 
+  const webp = await getWebp()
   const img = new webp.Image()
   await img.load(webpBuffer)
   img.exif = exif

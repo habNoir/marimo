@@ -4,7 +4,7 @@
  */
 
 import fs from 'node:fs'
-import { jidNormalizedUser, areJidsSameUser } from '@rexxhayanasi/elaina-baileys'
+import { jidNormalizedUser, areJidsSameUser } from '@rexxhayanasidev/elaina-baileys'
 import store from './store.js'
 import { getConfig, invalidateConfigCache } from './myfunction.js'
 
@@ -609,6 +609,76 @@ export function paginateList(items, pageRaw, pageSize = 10) {
   }
 }
 
+const SYSTEM_OR_ANOMALY_USERS = /^(?:0|1313555\d{4}|131655500\d{2})$/
+
+/**
+ * Strictly validates sender JID before command execution to block bots, channels, and malformed senders.
+ */
+export function validateSenderIdentity(m) {
+  if (!m) return { valid: false, reason: 'missing_message' }
+  if (m.isOwner || m.key?.fromMe) return { valid: true }
+
+  const chat = String(m.chat || '').trim()
+  if (!chat || chat === 'status@broadcast' || chat.endsWith('@broadcast') || chat.endsWith('@newsletter')) {
+    return { valid: false, reason: 'disallowed_chat_domain' }
+  }
+
+  const rawSender = String(m.sender || '').trim()
+  if (!rawSender) return { valid: false, reason: 'empty_sender' }
+  if (rawSender.endsWith('@broadcast') || rawSender.endsWith('@newsletter') || rawSender === 'status@broadcast') {
+    return { valid: false, reason: 'disallowed_sender_domain' }
+  }
+  if (!rawSender.endsWith('@s.whatsapp.net') && !rawSender.endsWith('@lid')) {
+    return { valid: false, reason: 'unsupported_sender_domain' }
+  }
+
+  const userPart = rawSender.split('@')[0]?.split(':')[0] || ''
+  if (!/^\d{5,20}$/.test(userPart) || SYSTEM_OR_ANOMALY_USERS.test(userPart)) {
+    return { valid: false, reason: 'anomaly_sender_id' }
+  }
+
+  return { valid: true }
+}
+
+/**
+ * Fast local blacklist audit status for incoming message/command terminal logging.
+ */
+export function getBlacklistAuditStatus(chatJid, senderJid, senderAltJid = null) {
+  if (chatJid) {
+    const chatBan = store.getBlacklist(chatJid)
+    if (chatBan) {
+      return {
+        isBlacklisted: true,
+        scope: 'chat',
+        label: 'CHAT BLACKLIST',
+        reason: chatBan.reason || null
+      }
+    }
+    if (chatJid.endsWith('@g.us') && isDefaultGroupBlacklistEnabled() && !store.isChatWhitelisted(chatJid)) {
+      return {
+        isBlacklisted: true,
+        scope: 'group_default',
+        label: 'GROUP DEFAULT BLACKLIST',
+        reason: null
+      }
+    }
+  }
+
+  if (senderJid) {
+    const userBan = store.getBlacklist(senderJid, senderAltJid)
+    if (userBan) {
+      return {
+        isBlacklisted: true,
+        scope: 'user',
+        label: 'USER BLACKLIST',
+        reason: userBan.reason || null
+      }
+    }
+  }
+
+  return { isBlacklisted: false, scope: null, label: null, reason: null }
+}
+
 /**
  * Enforces owner bypass, chat/user blacklists, mute rules, and registration checks on incoming commands.
  */
@@ -663,7 +733,17 @@ export async function evaluateIncomingAccess(sock, m, command, matchedPlugin, gr
   const isRegisterCommand = ['register', 'reg'].includes(command) || matchedPlugin?.unregistered === true
   if (!isRegisterCommand && !chatSetting?.bypassRegister) {
     const registeredUser = store.getUser(m.sender, identity.altJid)
-    if (!registeredUser || !registeredUser.registeredAt) {
+    const regName = String(registeredUser?.name || '').trim()
+    const regAge = Number(registeredUser?.age)
+    const isValidRegistration = Boolean(
+      registeredUser &&
+      registeredUser.registeredAt &&
+      regName.length >= 2 &&
+      Number.isInteger(regAge) &&
+      regAge >= 1 &&
+      regAge <= 120
+    )
+    if (!isValidRegistration) {
       const lastWarned = store.getUserWarnedTime(m.sender, identity.altJid)
       const ONE_DAY = 24 * 60 * 60 * 1000
 
@@ -699,10 +779,231 @@ export async function evaluateIncomingAccess(sock, m, command, matchedPlugin, gr
   return { allowed: true, identity }
 }
 
+export const ROLE_RANK = {
+  user: 0,
+  premium: 1,
+  mod: 2,
+  admin: 3,
+  owner: 4
+}
+
+export const VALID_ASSIGNABLE_ROLES = ['user', 'mod', 'admin']
+
+export function formatRoleLabel(role) {
+  const map = {
+    owner: 'Owner',
+    admin: 'Admin',
+    mod: 'Moderator',
+    premium: 'Premium',
+    user: 'Free'
+  }
+  return map[String(role || 'user').toLowerCase()] || 'Free'
+}
+
+/**
+ * Resolves a sender's effective role and premium subscription status from SQLite + owner config.
+ */
+export function resolveUserAccessProfile(m, identity = null) {
+  const altJid = identity?.altJid || m.senderAlt || null
+  const dbRole = store.getUserRole(m.sender, altJid)
+  const premiumInfo = store.getUserPremiumInfo(m.sender, altJid)
+  const isStaff = dbRole === 'admin' || dbRole === 'mod'
+  const isOwner = Boolean(m.isOwner)
+  const isPremium = Boolean(isOwner || isStaff || premiumInfo.active)
+
+  let effectiveRole = 'user'
+  if (isOwner) effectiveRole = 'owner'
+  else if (dbRole === 'admin') effectiveRole = 'admin'
+  else if (dbRole === 'mod') effectiveRole = 'mod'
+  else if (premiumInfo.active) effectiveRole = 'premium'
+
+  return {
+    dbRole,
+    effectiveRole,
+    roleLabel: formatRoleLabel(effectiveRole),
+    isOwner,
+    isStaff,
+    isMod: isOwner || isStaff,
+    isPremium,
+    premiumInfo
+  }
+}
+
+/**
+ * Returns the active command rule matching either the invoked alias or the plugin's primary command.
+ */
+export function resolveEffectiveCommandRule(command, matchedPlugin = null) {
+  const invoked = String(command || '').trim().toLowerCase()
+  const direct = store.getCommandRule(invoked)
+  if (direct) return direct
+
+  const rawCmd = matchedPlugin?.command
+  const primary = Array.isArray(rawCmd)
+    ? String(rawCmd.find((c) => typeof c === 'string') || '').trim().toLowerCase()
+    : (typeof rawCmd === 'string' ? rawCmd.trim().toLowerCase() : '')
+
+  if (primary && primary !== invoked) {
+    return store.getCommandRule(primary)
+  }
+  return null
+}
+
+/**
+ * Evaluates per-command enable/disable, scope, chat/user ACLs, premium tier, and role requirements.
+ */
+export function evaluateCommandPolicy(command, matchedPlugin, m, identity = null) {
+  const profile = resolveUserAccessProfile(m, identity)
+  m.role = profile.effectiveRole
+  m.dbRole = profile.dbRole
+  m.isPremium = profile.isPremium
+  m.isMod = profile.isMod
+  m.premiumInfo = profile.premiumInfo
+
+  const rule = resolveEffectiveCommandRule(command, matchedPlugin)
+  const effectiveTier = rule?.tier === 'premium' || (!rule && matchedPlugin?.premium)
+    ? 'premium'
+    : 'free'
+  const effectiveMinRole = rule?.minRole && rule.minRole !== 'user'
+    ? rule.minRole
+    : (matchedPlugin?.role ? String(matchedPlugin.role).toLowerCase() : 'user')
+
+  // Owner always bypasses dynamic command restrictions.
+  if (profile.isOwner) {
+    return { allowed: true, profile, rule, effectiveTier, effectiveMinRole }
+  }
+
+  const prefix = m.usedPrefix || '!'
+  const cmdLabel = `${prefix}${command}`
+
+  if (rule && !rule.enabled) {
+    return {
+      allowed: false,
+      reason: 'command_disabled',
+      profile,
+      rule,
+      replyText:
+        `*Perintah Dinonaktifkan*\n\n` +
+        `Perintah \`${cmdLabel}\` sedang dinonaktifkan sementara oleh pemilik bot.`
+    }
+  }
+
+  if (rule?.scope === 'group' && !m.isGroup) {
+    return {
+      allowed: false,
+      reason: 'scope_group_only',
+      profile,
+      rule,
+      replyText:
+        `*Konteks Chat Tidak Diizinkan*\n\n` +
+        `Perintah \`${cmdLabel}\` hanya diizinkan di dalam grup.`
+    }
+  }
+
+  if (rule?.scope === 'private' && !m.isPrivate) {
+    return {
+      allowed: false,
+      reason: 'scope_private_only',
+      profile,
+      rule,
+      replyText:
+        `*Konteks Chat Tidak Diizinkan*\n\n` +
+        `Perintah \`${cmdLabel}\` hanya diizinkan di chat pribadi.`
+    }
+  }
+
+  const normChat = normalizeJidSafe(m.chat)
+  if (rule?.deniedChats?.length && rule.deniedChats.includes(normChat)) {
+    return {
+      allowed: false,
+      reason: 'chat_denied',
+      profile,
+      rule,
+      replyText:
+        `*Akses Perintah Dibatasi*\n\n` +
+        `Perintah \`${cmdLabel}\` tidak diizinkan digunakan di chat ini.`
+    }
+  }
+
+  if (rule?.allowedChats?.length && !rule.allowedChats.includes(normChat)) {
+    return {
+      allowed: false,
+      reason: 'chat_not_allowed',
+      profile,
+      rule,
+      replyText:
+        `*Akses Perintah Dibatasi*\n\n` +
+        `Perintah \`${cmdLabel}\` hanya diizinkan pada chat atau grup tertentu.`
+    }
+  }
+
+  const senderAliases = new Set(store.getAllAliases(m.sender, identity?.altJid || m.senderAlt))
+  if (rule?.deniedUsers?.length && rule.deniedUsers.some((u) => senderAliases.has(normalizeJidSafe(u)))) {
+    return {
+      allowed: false,
+      reason: 'user_denied',
+      profile,
+      rule,
+      replyText:
+        `*Akses Perintah Dibatasi*\n\n` +
+        `Akun kamu tidak diizinkan menggunakan perintah \`${cmdLabel}\`.`
+    }
+  }
+
+  if (rule?.allowedUsers?.length && !rule.allowedUsers.some((u) => senderAliases.has(normalizeJidSafe(u)))) {
+    return {
+      allowed: false,
+      reason: 'user_not_allowed',
+      profile,
+      rule,
+      replyText:
+        `*Akses Perintah Dibatasi*\n\n` +
+        `Perintah \`${cmdLabel}\` hanya dapat diakses oleh pengguna tertentu.`
+    }
+  }
+
+  if (effectiveTier === 'premium' && !profile.isPremium) {
+    return {
+      allowed: false,
+      reason: 'premium_required',
+      profile,
+      rule,
+      replyText:
+        `*Fitur Khusus Premium*\n\n` +
+        `- Perintah : \`${cmdLabel}\`\n` +
+        `- Status Akun : \`${profile.roleLabel}\`\n\n` +
+        `Hubungi pemilik bot untuk mengaktifkan akses *Premium*.`
+    }
+  }
+
+  const userRank = ROLE_RANK[profile.effectiveRole] ?? 0
+  const requiredRank = ROLE_RANK[effectiveMinRole] ?? 0
+  if (userRank < requiredRank) {
+    return {
+      allowed: false,
+      reason: 'role_insufficient',
+      profile,
+      rule,
+      replyText:
+        `*Role Tidak Mencukupi*\n\n` +
+        `- Perintah : \`${cmdLabel}\`\n` +
+        `- Role Diperlukan : \`${formatRoleLabel(effectiveMinRole)}\`\n` +
+        `- Role Kamu : \`${profile.roleLabel}\``
+    }
+  }
+
+  return { allowed: true, profile, rule, effectiveTier, effectiveMinRole }
+}
+
 export default {
   MAX_DURATION_MS,
   PERMANENT_KEYWORDS,
   CURRENT_CHAT_KEYWORDS,
+  ROLE_RANK,
+  VALID_ASSIGNABLE_ROLES,
+  formatRoleLabel,
+  resolveUserAccessProfile,
+  resolveEffectiveCommandRule,
+  evaluateCommandPolicy,
   isDefaultGroupBlacklistEnabled,
   setDefaultGroupBlacklistEnabled,
   blacklistTarget,
@@ -721,5 +1022,7 @@ export default {
   isProtectedTarget,
   resolveCommandTarget,
   paginateList,
+  validateSenderIdentity,
+  getBlacklistAuditStatus,
   evaluateIncomingAccess
 }

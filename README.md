@@ -2,16 +2,16 @@
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  Marimo ── v2.0.6                                           │
+│  Marimo ── v3.0.0                                           │
 │  WhatsApp Multi-Device Autonomous Engine                    │
-│  Built on Elaina-Baileys Modernized Socket Architecture     │
+│  Elaina-Baileys Socket + Native Go VoIP Sidecar (CGO=0)     │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 <p align="center">
-<img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js Version" />
+<img src="https://img.shields.io/badge/Node.js-%3E%3D20.6-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js Version" />
+<img src="https://img.shields.io/badge/Go_Sidecar-%3E%3D1.23_(CGO%3D0)-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go Sidecar" />
 <img src="https://img.shields.io/badge/Module-ESM-F7DF1E?style=flat-square&logo=javascript&logoColor=black" alt="ESM" />
-<img src="https://img.shields.io/badge/Engine-Elaina--Baileys-7F5AF0?style=flat-square&logo=whatsapp&logoColor=white" alt="Elaina Baileys" />
 <img src="https://img.shields.io/badge/Database-SQLite_(WAL)-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite" />
 <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
 </p>
@@ -20,90 +20,94 @@
 
 ## Overview
 
-Marimo is a lightweight, high-performance WhatsApp Multi-Device bot built on top of [`elaina-baileys`](https://github.com/rexxzyid/elaina-baileys). Designed for speed, reliability, and clean Indonesian UX, it features non-blocking parallel command execution, automatic hot reload, hardened SQLite WAL session persistence, native HD media & auto-MP3 downloaders, adaptive zero-freeze animated/audio stickers, and deep View-Once/protocol inspection.
+Marimo `v3.0.0` is a high-performance WhatsApp Multi-Device bot built on top of [`elaina-baileys`](https://github.com/rexxzyid/elaina-baileys) paired with a zero-CGO native Go VoIP sidecar (`native/voip-core`). It features non-blocking concurrent dispatch, hot reload, hardened SQLite WAL session and `userDevicesCache` persistence, isolated short-lived BotGuard WebPO workers (`utils/workers/webpoMinter.js`), Make-Before-Break Group Voice Chat streaming (`!playcall`), unified local Brat stickers (`!brat`), integrated YouTube search & HD MP4/MP3 downloading (`!yt`, `!yts`, `!play`), per-group NSFW governance (`!nsfw`), and pure-fetch XNXX search & downloading (`!xnxx`).
 
 ## Key Features
 
 | Feature | Technical Description |
 |---|---|
-| Dual Connection Gateway | Supports 8-character pairing codes (auto-detecting WhatsApp Regular `android` vs Business `smb_android` companion profiles via dual-path `Node.js >= 20.6` `SMB_ANDROID` hook compatible with both modern `src/protocol/validate-connection.js` and legacy `src/Utils/validate-connection.js`, strict profile isolation keeping `webInfo` off `android`, `utils/pairingGuard.js` stanza guard, and incomplete-pairing SQLite rollback) and direct Web Browser (`Chrome Desktop`) terminal QR codes. |
-| Recode-Safe Version Checker & Auto-Updater (`!update`) | Checks GitHub releases on startup and periodically, detects locally recoded files via Git blob SHA-1 (Git & non-Git ZIP installs), supports `safe`, `merge` (3-way), and `core` strategies, smart-merges `config.json` & `package.json`, locks custom paths via `ignoreFiles`/`.updateignore`, validates syntax with `node --check`, and creates automatic rollback snapshots (`.marimo-backups/`). |
-| Automatic Hot Reload | Built-in foreground supervisor + recursive watcher (`utils/hotreload.js`) reloads `plugins/**`, `handler.js`, and `config.json` live with zero disconnect, and gracefully restarts on core `index.js` / `utils/**` edits after `node --check`. |
-| Zero-Queue Parallel Engine | Non-blocking concurrent `messages.upsert` dispatch, O(1) command index, RAM-cached config, non-blocking chained reactions (`⌛ → ✔️ / ✖️`), `fireInitQueries: false` reconnect burst elimination, and bounded LRU RAM fast-path caches (`groupMetadata` 300 / `messages` 2000) with real-time `groups.update` & `group-participants.update` invalidation. |
-| 24/7 Anti-Logout & Hardened SQLite WAL Store | Persists session keys without pruning live pre-keys via tuned `better-sqlite3` WAL mode, serialized `creds.update` writes, Anti-False-Logout transient `401` verification gate, `440` replacement cooldown, `30s` stability backoff reset, 60s Zombie/Half-Open WebSocket frame watchdog, `rate-overlimit` pairing stop-guard, hourly passive WAL checkpoints + 7-day CRM pruning, multi-batch `offline_batch` draining (`utils/offlineSync.js`), and top-level `<status>` ACKing. |
-| Integrated User, Chat & Blacklist Management | Unified PN↔LID identity engine (`utils/accessManager.js`) powering `!user`/`!listuser`/`!unreg`, `!chat`/`!listchat`, and upgraded `!blacklist`/`!unblacklist`/`!listblacklist` with `defaultGroupBlacklist: true` (groups blocked by default until whitelisted via `!unblacklist` or `!chat allow`), chat mute, per-chat registration bypass, WhatsApp `@username` tracking, `#index` targeting, and compound durations (`1d12h`, `2w`). |
-| Forensic Call Debugger (`!calldebug`) | Non-root Linked Device `CB:call` interceptor (`utils/calldebug.js`) that captures call signaling, decodes binary `<te>`/`<te2>` IPv4/IPv6 endpoints, classifies Meta/TURN relays vs peer IPs with geolocation, persists history in SQLite, and dispatches a single consolidated post-call report to self-chat (default `off`, toggle via `!calldebug on/off`). |
-| Native HD Media & Auto-MP3 Downloaders | TikTok (`!tt`) and zero-CAPTCHA Instagram (`!ig`) downloaders automatically deliver HD videos/photos (`{ hd: true }`) along with `MP3` audio (when available), plus optional `mp3`/`mp4` modes. |
-| Adaptive Zero-Freeze Sticker & Audio Sticker Engine | Fast 6-frame complexity & CRT-scanline/VHS-noise probe encodes full-canvas animated WebP strictly within WhatsApp Mobile limits (`≤ 840 KB`, `≤ 260 frames`, 0 seams) paired with 64k Opus + 32-bar waveform for `!sa`. |
-| Deep View-Once Extractor (`!rvo`) | Powered by Android / SMB Android companion delivery, `ExtracViewOnceMessageTYPE`, `spoilerMessage` unwrapping, PDO resend fallback, and `BufferJSON` SQLite write-through persistence across all 7 View-Once types (text, image, video, audio, video note, document, sticker). |
-| Channel Push (`!pushch`) | Publishes text, HD media, documents, PTT voice notes, and static/animated/Lottie/audio stickers directly to admin-managed WhatsApp Channels. |
-| Zero-Delay CDN Media Relay | Caches pre-uploaded CDN tokens in RAM (`prepareWAMessageMedia` + `relayMessage`) for instant `!menu` and `!stats` delivery. |
-| Live Photo / Motion Photo (`!fotolive`) | Converts short videos into native WhatsApp Motion Photos (ImgVid) encoded at H.264 `crf 17` 30fps + `192k` AAC. |
-| BMKG Realtime Earthquake Alerts (`!gempa`) | Fetches official BMKG TEWS seismic data with HD Shakemap infographics and supports per-chat automatic real-time notifications (`on`/`off`/`status`). |
-| Local Canvas Sticker Suite | Renders `!brat`, `!brat2` (animated with Apple emojis), `!bratg`, and `!fakexnxx` locally via `@napi-rs/canvas` and `sharp` without external API dependencies. |
-| Consistent Indonesian UX & Strict Validation | All managed plugins and system notices use neutral, concise Indonesian with `*Bold*`, `` `backtick` ``, bullet `- `, zero waiting messages, strict input validation, and centralized error reporting (`utils/errorHandler.js`). |
-| CRM Forensic Debugger Suite | Owner toolset (`!crm`, `!crm2`, `!insp`, `!proto`, `!adn`, `!fn`, `!relay`, `!lastchat`) for inspecting Protobuf schemas, decrypted secret envelopes, XML stanzas, and SQLite message history. |
+| Dual Connection Gateway | Supports 8-character pairing codes (auto-detecting Regular WhatsApp `desktop` vs WhatsApp Business `smb_android` companion profiles with minimal ESM hook, `utils/pairingGuard.js` stanza guard, and incomplete-pairing rollback) and Web QR code linking. |
+| Hardened Session & Anti-Bad-MAC Guard (`utils/sessionGuard.js`) | Serializes SQLite `signal_keys` writes, revives array/base64 Buffers without corrupting sparse numeric maps, validates credential integrity before `saveCreds`, auto-recovers corrupt `session.db` from `.bak`, quarantines malformed Signal rows, and surgically heals repeated peer `Bad MAC` / group `SenderKey` failures without touching login credentials. |
+| Role, Premium & Per-Command Access Control (`!cmdaccess`, `!prem`, `!role`) | O(1) RAM-cached `command_rules` SQLite engine supporting per-command `enable`/`disable`, `free`/`prem` tier assignment, minimum role (`user`, `premium`, `mod`, `admin`, `owner`), chat scope (`all`/`group`/`private`), and chat/user allowlists & denylists alongside timed/permanent Premium management. |
+| Live Plugin Manager with Hot Reload (`!plugin`) | Owner commands (`list`, `get`, `add`, `del`, `reload`) with `node --check` temp-file syntax validation, atomic rollback on ESM errors, instant command-index refresh, and fs-watcher race suppression (`utils/pluginManager.js`). |
+| Complete Group Management & Reaction Moderation (`!group`, `!kick`, `!add`, `!del`, `!edit`) | Full WhatsApp group controls (`open`/`close`, `lock`/`unlock`, `memberadd`, `approve`, `ephemeral`, `requests`/`approveall`/`rejectall`, `promote`/`demote`, `setname`/`setdesc`/`setpp`, `link`/`revoke`, `hidetag`/`tagall`) plus admin-only reaction-triggered delete (`🗑️`/`❌`) and kick (`👢`/`🚫`) via `!group reactmod on`. |
+| Pure-Scrape No-API-Key Downloaders & Cross-Platform Slide Carousels | Zero-API-key HD media + automatic `MP3` downloaders for YouTube (`!yt`/`!yts`/`!play`), TikTok (`!tt`), Instagram 20-slide carousels (`!ig`), Twitter/X (`!x`/`!tw`), Facebook (`!fb`), Pinterest + CSRF Search (`!pin`), SoundCloud + Search (`!sc`), Threads (`!threads`), and NSFW-guarded XNXX (`!xnxx`), delivering multi-slide posts & searches via chunked `HSCROLL_CARDS` interactive slide carousels compatible with Regular WA, WA Business, iOS, and Web (`utils/mediaDelivery.js`). |
+| Native Go VoIP Sidecar (`native/voip-core`) | Replaces `node-datachannel` with a standalone `CGO_ENABLED=0` Go binary (`bin/marimo-voip-{win-x64.exe,linux-x64}`) performing dual-port ICE-Lite UDP races (`3480`/`3478`, `USERNAME` > 255B), RFC 7983 DTLS/STUN demux, SHA-256 DTLS fingerprint pinning, SCTP Stream 0 transport, STUN Allocate + 5s WA Ping keepalives, E2E-SRTP/WARP encryption, Make-Before-Break `switch_relay_atomic`, and token-authenticated loopback TCP audio IPC. |
+| Group Voice Chat Resilience (`!playcall` / `!pc`) | Anti-`412` lightweight single-target/`phash` offers (zero 31-user pre-offer fanout), anti-`411` `CB:call` + `messages.upsert` stub observation & fallback (`preaccept`/`accept`), 32-peer parallel `<enc_rekey>` with 3s per-device timeouts, and direct YouTube song-title search (`!pc <judul lagu>`). |
+| Isolated RAM Hygiene & Fast Sync | Short-lived BotGuard/JSDOM worker (`utils/workers/webpoMinter.js`, `execArgv: []`), dead-dependency removal, `userDevicesCache` SQLite hydration, and tuned `offlineSync.js` batch draining (`100`–`200` stanzas per batch). |
+| YouTube Search & Downloader (`!yt`, `!yts`, `!play`) | Pure-Node SABR + WebPO + Innertube pipeline supporting 6-item search (`!yts`), one-command `!play <judul>` (`MP3` <= 60m / 60 MB), and HD MP4 (`<= 30m / 95 MB`) + auto-`MP3` delivery with `mp3`/`mp4` mode flags. |
+| Unified Local Brat Canvas (`!brat`) | Bundles local `assets/fonts/LiberationSansNarrow-Regular.ttf`, supports static & animated WebP (`< 500 KB` via `ffmpeg-static`) across `white`, `green`, and `black` themes with graceful local Apple emoji sprite fallback. |
+| Per-Group NSFW Governance & XNXX (`!nsfw`, `!xnxx`) | SQLite-backed per-group toggle (`!nsfw on/off/status`, `!chat nsfw`), global `config.nsfw` switches, pure-`fetch` XNXX search (`8` results) and `95 MB`-capped video downloader with automatic HD->SD fallback or HLS FFmpeg remux. |
+| Recode-Safe Auto-Updater & Hot Reload | GitHub version checker + `safe`/`merge`/`core` updates with `.marimo-backups/` rollback (`!update`) plus zero-disconnect `plugins/`/`handler.js`/`config.json` hot reload (`utils/hotreload.js`). |
+| HD Media Downloaders, Stickers & Tools | TikTok (`!tt`), Instagram (`!ig`), adaptive zero-freeze WebP/audio stickers (`!s`, `!sa`), 7-type View-Once extractor (`!rvo`), BMKG `!gempa`, `!fotolive`, `!pushch`, `!spamedit`, and `!user`/`!chat`/`!blacklist` management. |
 
 ## Directory Structure
 
 ```text
 marimo/
-├── index.js                   # Main entrypoint, hot-reload supervisor & WhatsApp socket core
-├── handler.js                 # O(1) command dispatcher, dedup, registration & permission guards
-├── config.json                # Bot metadata, owner numbers, prefix mode & permission messages
-├── package.json               # ESM package metadata, dependencies & npm start script
-├── CHANGELOG.md               # Full chronological release changelog
-├── database/
-│   ├── session/               # SQLite session storage (session.db, WAL mode)
-│   └── crmdb.db               # SQLite message & XML stanza audit store
-├── media/
-│   ├── emoji-apple.json       # Apple emoji dataset for local Brat2 rendering
-│   ├── impact.ttf             # Impact typography asset
-│   ├── menu_gif.mp4           # Menu video asset (pre-uploaded CDN cache)
-│   └── menu_voice.ogg         # Menu voice note asset (48kHz Mono Opus)
+├── index.js                         # Main entrypoint, hot-reload supervisor & WhatsApp socket core
+├── handler.js                       # O(1) command dispatcher, dedup, registration & permission guards
+├── config.json                      # Bot metadata, owner numbers, nsfw policy, prefix & messages
+├── package.json                     # ESM package metadata, dependencies & build:voip / start scripts
+├── CHANGELOG.md                     # Full chronological release changelog
+├── assets/
+│   └── fonts/
+│       └── LiberationSansNarrow-Regular.ttf # Bundled local Narrow font for unified !brat canvas
+├── bin/                             # Compiled CGO_ENABLED=0 native Go VoIP sidecars (git-ignored)
+│   ├── marimo-voip-win-x64.exe
+│   └── marimo-voip-linux-x64
+├── native/
+│   └── voip-core/                   # Standalone Go VoIP sidecar (ICE, DTLS, SCTP, STUN, WARP SRTP, IPC)
+│       ├── go.mod
+│       ├── main.go
+│       ├── protocol/                # crypto.go, stun.go & KAT unit tests
+│       └── relay/                   # transport.go & dual-port race / fingerprint pin tests
+├── scripts/
+│   └── build-voip.mjs               # Cross-OS builder targeting windows/amd64 and linux/amd64
 ├── utils/
-│   ├── accessManager.js       # Unified PN↔LID identity, duration/target validator & incoming access gate
-│   ├── calldebug.js           # Raw CB:call forensic interceptor, binary IP decoder & single post-call reporter
-│   ├── offlineSync.js         # Multi-batch offline_batch drainer & top-level <status> ACK resilience guard
-│   ├── companionPlatform.js   # Auto Regular/Business detector, Android/SMB Android ESM hook & profile resolver
-│   ├── pairingGuard.js        # Pairing code stanza guard & incomplete-pairing auth integrity helpers
-│   ├── updater.js             # Recode-safe version checker, 3-way updater, smart config/pkg merger & rollback engine
-│   ├── hotreload.js           # Automatic file watcher (instant reload + safe core restart + updater suspend hook)
-│   ├── logger.js              # Structured terminal logger & event inspector
-│   ├── errorHandler.js        # Centralized fault trap & non-blocking ⌛ → ✔️ / ✖️ lifecycle
-│   ├── store.js               # Tuned SQLite WAL store (auth, contacts/usernames, groups, chats, users, bans, call_logs)
-│   ├── crmstore.js            # SQLite protobuf store, batched upserts & secret decryption
-│   ├── sticker.js             # Adaptive complexity-probed zero-freeze WebP/EXIF engine
-│   └── myfunction.js          # Core helpers: RAM config cache, local 7-type View-Once extractor, media probes
+│   ├── voip/                        # V3 signalingV3.js, sidecarClient.js & opusFeeder.js
+│   ├── workers/webpoMinter.js       # Isolated child-process BotGuard JSDOM WebPO token minter
+│   ├── bratRenderer.js              # Local static & <500 KB animated WebP Brat sticker engine
+│   ├── youtubeService.js            # YouTube search, URL parser & 30m/95MB + 60m/60MB downloader
+│   ├── youtubeAudio.js              # Pure-Node SABR streamer & Worker WebPO client
+│   ├── xnxxScraper.js               # Pure-fetch XNXX search & High->Low 95 MB video downloader
+│   ├── voipPlayer.js                # Group Voice Chat queue controller & YouTube stream resolver
+│   ├── voiceChatObserver.js         # Passive CB:call & messages.upsert Voice Chat hint observer
+│   ├── accessManager.js             # PN<->LID identity, duration/target validation & access gate
+│   ├── offlineSync.js               # Fast batched offline catch-up drainer & <status> ACK guard
+│   ├── store.js                     # Tuned SQLite WAL store + role/premium/command_rules/reactMod/nsfw & userDevicesCache
+│   ├── sessionGuard.js              # Hardened Signal key store, Buffer reviver, SQLite recovery & surgical Bad MAC healer
+│   ├── pluginManager.js             # Syntax-checked live plugin CRUD & hot-reload controller
+│   ├── groupHelper.js               # PN/LID group target resolution, safe add/kick/delete/edit key helpers
+│   ├── mediaScrapers.js             # Zero-API-key pure scrapers for Twitter/X, Facebook, Pinterest, SoundCloud & Threads
+│   ├── mediaDelivery.js             # Cross-platform HSCROLL_CARDS slide carousel, Album fallback & WebP->JPEG normalizer
+│   ├── crmstore.js                  # SQLite protobuf store & secret decryption
+│   ├── sticker.js                   # Adaptive complexity-probed WebP & EXIF engine
+│   └── myfunction.js                # Core helpers, local RVO extractor, MP3/Opus/metadata probes
 └── plugins/
-    ├── downloader/            # TikTok (!tt) & Instagram (!ig) HD + MP3 downloaders
-    ├── fun/                   # Brat, Brat2 (animated), BratG, FakeXNXX
-    ├── general/               # Menu & System Stats / Ping
-    ├── owner/                 # Base Updater (!update), User & Chat Management (!user, !chat), Blacklist suite, Call Debug, Push Channel, Session Edit Stress-Test (!spamedit), CRM Suite
-    ├── tools/                 # Gempa (BMKG), LivePhoto, RVO, Sticker, Sticker Audio, CRM Relay
-    └── user/                  # Private-chat Member Registration (!register)
+    ├── downloader/                  # tiktok.js, instagram.js, youtube.js, twitter.js, facebook.js, pinterest.js, soundcloud.js, threads.js, xnxx.js
+    ├── fun/                         # brat.js (static + animated)
+    ├── general/                     # menu.js, stats.js
+    ├── group/                       # groupmanage.js, kick.js, add.js, delete.js, edit.js
+    ├── owner/                       # cmdaccess.js, rolemanage.js, pluginmanage.js, chatmanage.js, usermanage.js, blacklist suite, pushch.js, spamedit.js, calldebug.js, update.js, crm.js
+    ├── tools/                       # nsfw.js, playcall.js, rvo.js, sticker.js, stickeraudio.js, livephoto.js, gempa.js, crm.js
+    └── user/                        # register.js
 ```
-
-> Any `.js` module dropped inside a subfolder of `./plugins/` is automatically discovered, syntax-checked, and hot-mounted without restarting the bot.
 
 ## Prerequisites
 
-- **Node.js**: v20.6.0 or newer (Node.js 22–24 recommended)
-- **FFmpeg**: bundled automatically via `ffmpeg-static` and registered into `PATH` at startup
+- **Node.js**: `v20.6.0` or newer (Node.js `22`–`24` recommended)
+- **Go (`1.23+`)**: required when compiling or rebuilding the native VoIP sidecar (`npm run build:voip`)
+- **FFmpeg**: bundled automatically via `ffmpeg-static` (registered into `PATH` at startup)
 - **Git**
 
-## Installation
+## Installation & Native VoIP Build
 
-**1. Clone the repository**
+**1. Clone the repository & install Node packages**
 
 ```bash
 git clone https://github.com/habNoir/marimo.git
 cd marimo
-```
-
-**2. Install dependencies**
-
-```bash
 npm install
 ```
 
@@ -111,37 +115,42 @@ Core dependencies:
 
 | Package | Purpose |
 |---|---|
-| [`elaina-baileys`](https://github.com/rexxzyid/elaina-baileys) | Modernized WhatsApp Multi-Device socket engine (HD media, Audio Sticker, View-Once extractor) |
-| `better-sqlite3` | High-performance native SQLite driver for ACID WAL persistence |
-| `@napi-rs/canvas` | Rust-backed native Canvas renderer for local sticker generation |
-| `sharp` | High-speed image resizing and WebP conversion (`libvips`) |
-| `node-webpmux` | WebP container & EXIF metadata support |
-| `ffmpeg-static` | Bundled FFmpeg binary for WebP, Opus, MP3, H.264, and metadata probing |
-| `fluent-ffmpeg` | FFmpeg command helper |
-| `axios` | HTTP client utility |
-| `qrcode-terminal` | Terminal QR code renderer for device linking |
-| `pino` | Low-overhead logger for Baileys core |
+| [`@rexxhayanasidev/elaina-baileys`](https://github.com/rexxzyid/elaina-baileys) | WhatsApp Multi-Device socket engine (HD media, Audio Stickers, View-Once support) |
+| `better-sqlite3` | Native SQLite WAL driver for auth, contacts, groups, NSFW flags, and `userDevicesCache` |
+| `youtubei.js` / `googlevideo` / `bgutils-js` / `jsdom` | Pure-Node YouTube search, SABR media streaming, and isolated worker WebPO minting |
+| `@napi-rs/canvas` & `sharp` | Local Canvas & image pipeline for unified `!brat` and sticker rendering |
+| `node-webpmux` & `ffmpeg-static` | WebP EXIF containers, animated Brat WebP encoding, Opus, MP3, and MP4 muxing |
+| `qrcode-terminal` & `pino` | Terminal QR code output and low-overhead Baileys logging |
 
-**3. Configure the bot**
+**2. Build the Native Go VoIP Sidecar (`CGO_ENABLED=0`)**
 
-Edit `config.json` to match your setup:
+```bash
+npm run build:voip
+```
+
+This runs [scripts/build-voip.mjs](file:///c:/Users/Administrator/Documents/Coding%20Project/NodeJS/habNoir/scripts/build-voip.mjs) with `CGO_ENABLED=0` and outputs static binaries to `bin/`:
+- Windows x64: `bin/marimo-voip-win-x64.exe`
+- Linux x64: `bin/marimo-voip-linux-x64`
+
+You can override the sidecar path at runtime via `VOIP_CORE_BIN=/path/to/marimo-voip`.
+
+**3. Configure `config.json`**
 
 ```json
 {
   "botName": "Marimo",
   "ownerName": "habNoir",
-  "botVersion": "2.0.6",
+  "botVersion": "3.0.0",
   "deviceProfile": "auto",
-  "ownerNumbers": [
-    "628138174768"
-  ],
-  "stickerData": {
-    "packname": "Marimo",
-    "author": "habNoir"
-  },
+  "ownerNumbers": ["628138174768"],
+  "stickerData": { "packname": "Marimo", "author": "habNoir" },
   "channelID": "120363429995207955@newsletter",
   "callDebug": false,
   "defaultGroupBlacklist": true,
+  "nsfw": {
+    "enabled": true,
+    "allowPrivate": true
+  },
   "autoUpdate": {
     "enabled": true,
     "autoApply": false,
@@ -150,154 +159,105 @@ Edit `config.json` to match your setup:
     "branch": "main",
     "checkIntervalHours": 6,
     "notifyOwner": true,
-    "ignoreFiles": [
-      "config.json"
-    ]
+    "ignoreFiles": ["config.json"]
   },
   "prefix": {
     "multi": false,
     "single": "!",
     "list": ["!", ".", "/", "#", "?"]
-  },
-  "messages": {
-    "permission": {
-      "owner": "*Akses Ditolak*\n\nPerintah ini hanya dapat digunakan oleh pemilik bot.",
-      "group": "*Konteks Tidak Sesuai*\n\nPerintah ini hanya dapat digunakan di dalam grup.",
-      "private": "*Konteks Tidak Sesuai*\n\nPerintah ini hanya dapat digunakan di chat pribadi.",
-      "admin": "*Izin Diperlukan*\n\nPerintah ini hanya dapat digunakan oleh admin grup.",
-      "botAdmin": "*Izin Bot Diperlukan*\n\nJadikan bot sebagai admin grup terlebih dahulu untuk menjalankan perintah ini.",
-      "registered": "*Sudah Terdaftar*\n\nAkun kamu sudah terdaftar di sistem dan dapat menggunakan seluruh perintah bot."
-    }
   }
 }
 ```
 
 | Field | Description |
 |---|---|
-| `botName` | Display name shown in menus, stickers, and logs |
-| `ownerName` | Owner display name |
-| `botVersion` | Version shown in `!menu` and `!stats` |
-| `ownerNumbers` | Array of phone numbers granted owner privileges |
-| `stickerData` | Default sticker pack name and publisher attribution |
-| `channelID` | WhatsApp Channel JID used for newsletter attribution headers |
-| `callDebug` | `true` enables post-call forensic reports to self-chat (default `false`, toggle via `!calldebug on/off`) |
-| `defaultGroupBlacklist` | `true` blocks all groups by default for non-owners until whitelisted via `!unblacklist` or `!chat allow` (default `true`, toggle via `!chat defaultbl on/off`) |
-| `autoUpdate` | Base version checker & recode-safe updater settings (`enabled`, `autoApply`, `mode`: `safe`/`merge`/`core`, `repo`, `branch`, `checkIntervalHours`, `notifyOwner`, `ignoreFiles`) |
-| `prefix.multi` | `true` enables all prefixes in `prefix.list`; `false` uses only `prefix.single` |
-| `messages.permission` | Standardized permission & registration notices |
+| `botVersion` | Version string shown in `!menu` and `!stats` (`3.0.0`) |
+| `nsfw.enabled` | Global master switch for NSFW commands such as `!xnxx` |
+| `nsfw.allowPrivate` | Permits `!xnxx` in private chats when `true` (groups always require `!nsfw on`) |
+| `defaultGroupBlacklist` | Blocks groups by default until approved via `!unblacklist` or `!chat allow` |
 
-## Running the Bot
+## Running Locally & Deploying on Linux (`/srv/botwa`)
 
-Start Marimo using npm or Node directly:
+Start locally with:
 
 ```bash
 npm start
 ```
 
-Or:
+### Linux Production Deployment (`/srv/botwa`, systemd)
 
-```bash
-node index.js
-```
+1. Sync source code to `/srv/botwa` (with Node.js 20+ and Go 1.23+ installed):
+   ```bash
+   cd /srv/botwa
+   npm ci --omit=dev
+   npm run build:voip
+   chmod +x bin/marimo-voip-linux-x64
+   ```
+   *(If cross-compiling from Windows via `npm run build:voip`, deploy `bin/marimo-voip-linux-x64` directly — no Go compiler or CGO/gcc runtime libraries are needed on the VPS.)*
+2. Configure `/etc/systemd/system/marimo.service`:
+   ```ini
+   [Unit]
+   Description=Marimo WhatsApp Bot v3.0.0
+   After=network-online.target
+   Wants=network-online.target
 
-On the first run without an active session, choose an authentication method:
+   [Service]
+   Type=simple
+   WorkingDirectory=/srv/botwa
+   ExecStart=/usr/bin/node /srv/botwa/index.js
+   Restart=on-failure
+   RestartSec=3
+   Environment=NODE_ENV=production
 
-1. **Pairing Code** — enter your phone number in international format without a leading `+` or `0` (e.g. `628123456789`)
-2. **QR Code** — scan the terminal QR matrix from **WhatsApp → Linked Devices → Link a Device**
-
-While running, saving any file under `plugins/`, `handler.js`, `config.json`, `utils/`, or `index.js` is automatically validated and hot-reloaded without manual restarts.
+   [Install]
+   WantedBy=multi-user.target
+   ```
+3. Enable & start the service:
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now marimo
+   journalctl -u marimo -f
+   ```
 
 ## Available Commands
 
 | Command | Category | Description | Access |
 |---|---|---|---|
-| `menu` / `help` | general | Menu utama atau daftar perintah per kategori (`!menu <kategori>`) | All Users |
-| `stats` / `botstats` / `status` / `ping` | general | Profil bot, latensi, RAM, CPU, dan ukuran database SQLite | All Users |
-| `tt` / `tiktok` / `ttdl` | downloader | Unduh video/slideshow TikTok HD + audio `MP3` otomatis (opsi `mp3`/`mp4`) | Registered |
-| `ig` / `igdl` / `instagram` / `igstory` | downloader | Unduh post/reel/carousel Instagram HD + audio `MP3` video (opsi `mp3`/`mp4`) | Registered |
-| `sticker` / `s` | tools | Ubah gambar atau video pendek (maks. `10 detik`) menjadi stiker WebP | Registered |
-| `stickeraudio` / `staudio` / `saudio` / `sa` | tools | Buat stiker audio WhatsApp tajam bebas freeze (1 langkah, 2 langkah, atau URL audio) | Registered |
-| `readvo` / `rvo` / `viewonce` | tools | Buka kembali pesan sekali lihat (teks, foto, video, suara, dokumen, stiker) | Registered |
-| `fotolive` / `livephoto` / `livepic` | tools | Konversi video (maks. `30 detik`) menjadi WhatsApp Live Photo HD | Registered |
-| `gempa` / `bmkg` / `infogempa` | tools | Info gempa terkini BMKG HD & kontrol notifikasi otomatis (`on`/`off`/`status`) | Registered |
-| `createrelay` / `relaymsg` | tools | Generator pesan relay interaktif (list, buttons, card, location, contact, newsletter, order) | Registered |
-| `brat` / `bratg` | fun | Stiker teks bergaya Brat (putih & pink) lokal berbasis Canvas | Registered |
-| `brat2` / `abrat` / `animbrat` | fun | Stiker teks Brat animasi lokal lengkap dengan emoji Apple | Registered |
-| `fakexnxx` | fun | Generator stiker kartu komentar (`nama\|komentar\|suka\|tidak_suka`) | Registered |
-| `register` / `reg` | user | Registrasi akun pengguna (`!register nama.umur`) | Private Chat |
-| `pushch` / `sendch` / `chpush` | owner | Publikasikan pesan/media/stiker audio langsung ke Saluran WhatsApp | Owner Only |
-| `blacklist` / `ban` / `blockchat` | owner | Blokir pengguna (lintas PN/LID/`@username`) atau grup sementara (`1d12h`, `2w`) atau permanen | Owner Only |
-| `unblacklist` / `unban` / `unblockchat` | owner | Buka blokir pengguna/grup (`#nomor`, nomor, JID, `expired`, `all`) sekaligus izinkan grup di mode default blacklist | Owner Only |
-| `listblacklist` / `listban` | owner | Daftar blacklist lengkap dengan filter (`user`/`grup`/`permanen`/`sementara`), pencarian (`cari`), dan pagination | Owner Only |
-| `user` / `usermanage` / `listuser` / `unreg` | owner | Manajemen pengguna terpadu (`list`, `cari`, `info`, `add`/`edit`, `unreg`, `resetwarn`, `blacklist`/`unblacklist`) | Owner Only |
-| `chat` / `chatmanage` / `listchat` | owner | Manajemen chat & grup terpadu (`list`, `cari`, `info`, `allow`, `defaultbl`, `mute`/`unmute`, `bypass`, `blacklist`, `sync`) | Owner Only |
-| `calldebug` / `cdebug` / `callinfo` / `lastcall` | owner | Kontrol Call Debug (`on`/`off`/`status`), riwayat panggilan (`last`), detail, dan stanza XML mentah (`raw`) | Owner Only |
-| `spamedit` / `testedit` | owner | Uji kestabilan sesi melalui rangkaian edit pesan target bertahap (`<jumlah> [jeda_ms]`, `status`, `stop`) | Owner Only |
-| `update` / `cekversi` / `version` / `autoupdate` | owner | Cek versi base, terapkan pembaruan aman anti-timpa recode (`safe`/`merge`/`core`), kelola `ignoreFiles`, backup & `rollback` | Owner Only |
-| `crm` / `crm2` / `insp` / `adn` / `relay` / `lastchat` / `fn` / `proto` | owner | CRM Debug Suite untuk inspeksi Protobuf, stanza XML, dan riwayat SQLite | Owner Only |
-
-## Plugin Specification
-
-Plugins are ES modules placed inside `./plugins/<category>/<filename>.js` following the 4-phase contract (**Guard → Validate → Work → Deliver**) — no local `try/catch`, no waiting text messages, and consistent Indonesian `*Bold*` + `` `backtick` `` formatting:
-
-```javascript
-/**
- * @file plugins/general/contoh.js
- * Brief technical description of the plugin functionality.
- */
-
-const handler = async (m, { conn, text, usedPrefix, command }) => {
-  const cleanText = (text || '').trim()
-
-  // 1. Guard: display usage guide when input is empty.
-  if (!cleanText) {
-    return await m.reply(
-      `*Contoh Fitur*\n\n` +
-      `Deskripsi singkat fungsi perintah ini.\n\n` +
-      `*Format:*\n` +
-      `\`${usedPrefix}${command} <teks>\`\n\n` +
-      `*Contoh:*\n` +
-      `\`${usedPrefix}${command} halo dunia\``
-    )
-  }
-
-  // 2. Validate: enforce specific bounds without generic errors.
-  if (cleanText.length > 100) {
-    return await m.reply(
-      `*Teks Terlalu Panjang*\n\n` +
-      `Panjang teks maksimal \`100\` karakter.\n` +
-      `- Input kamu : \`${cleanText.length}\` karakter`
-    )
-  }
-
-  // 3. Work & 4. Deliver: let unexpected errors propagate to utils/errorHandler.js.
-  return await m.reply(`*Hasil*\n\n- Input : \`${cleanText}\``)
-}
-
-handler.help = ['contoh <teks>']
-handler.tags = ['general']
-handler.command = ['contoh']
-
-// Optional permission guards (ditangani handler.js):
-// handler.owner = true
-// handler.group = true
-// handler.private = true
-// handler.admin = true
-// handler.botAdmin = true
-
-export default handler
-```
-
-## Terminal Logging Standard
-
-| Symbol | Meaning | Description |
-|---|---|---|
-| `[+]` | Success | Successful operations, hot reloads, and connections |
-| `[-]` | Failed | Errors and caught execution exceptions |
-| `[!]` | Warning | Warnings, reconnect drops, or permission rejections |
-| `[*]` | Info | General operational notices |
-| `[~]` | Process | Background tasks, core restarts, and cryptographic handshakes |
-| `[>]` | Running | Command dispatch and execution states |
+| `menu` / `help` | general | Menu utama atau daftar perintah per kategori | All Users |
+| `stats` / `botstats` / `status` / `ping` | general | Profil bot, latensi, RAM, CPU, dan ukuran SQLite | All Users |
+| `yt` / `youtube` / `yts` / `ytmp3` / `ytmp4` / `play` | downloader | Pencarian YouTube, video HD (`30m`/`95 MB`), dan audio `MP3` (`60m`/`60 MB`) | Registered |
+| `tt` / `tiktok` / `ttdl` | downloader | Unduh video/slideshow TikTok HD + audio `MP3` | Registered |
+| `ig` / `igdl` / `instagram` / `igstory` | downloader | Unduh post/reel/carousel Instagram HD + audio `MP3` | Registered |
+| `twitter` / `tw` / `x` / `xdl` | downloader | Unduh video HD, GIF, dan foto Twitter/X + `MP3` (tanpa API key) | Registered |
+| `facebook` / `fb` / `fbdl` | downloader | Unduh video/Reels Facebook HD + `MP3` (tanpa API key) | Registered |
+| `pinterest` / `pin` / `pindl` | downloader | Unduh pin foto/video HD atau cari gambar HD Pinterest (tanpa API key) | Registered |
+| `soundcloud` / `sc` / `scdl` | downloader | Cari & unduh track SoundCloud langsung menjadi `MP3` (tanpa API key) | Registered |
+| `threads` / `th` / `thdl` | downloader | Unduh foto, carousel, & video HD Threads + `MP3` (tanpa API key) | Registered |
+| `xnxx` / `xnxxsearch` / `xnxxdl` | downloader | Pencarian 8 video & unduh MP4 XNXX (`<= 95 MB`) | Registered + NSFW Gate |
+| `group` / `gc` / `grup` / `open` / `close` / `promote` / `demote` / `hidetag` / `tagall` / `reactmod` | group | Perizinan lengkap grup, link, permintaan gabung, & moderasi reaksi (`del`/`kick`) | Group (Admin/Owner) |
+| `kick` / `remove` / `add` / `invite` | group | Keluarkan atau tambahkan anggota grup (dengan proteksi admin/owner & fallback link `403`) | Group (Admin + Bot Admin) |
+| `del` / `delete` / `edit` | group | Hapus pesan terbalas atau edit pesan teks bot | Admin/Owner (Group) / Private |
+| `brat` / `bratvid` / `brat2` | fun | Stiker Brat statis & animasi `< 500 KB` (`white`, `green`, `black`) | Registered |
+| `nsfw` | tools | Cek status (`!nsfw`) atau ubah izin NSFW grup (`!nsfw on/off`) | Group (Admin/Owner) |
+| `playcall` / `pc` | tools | Putar tautan atau judul lagu YouTube ke Berbincang Grup VoIP | Group (Registered) |
+| `sticker` / `s` | tools | Ubah gambar atau video pendek menjadi stiker WebP | Registered |
+| `stickeraudio` / `staudio` / `saudio` / `sa` | tools | Buat stiker audio WhatsApp bebas freeze | Registered |
+| `readvo` / `rvo` / `viewonce` | tools | Ekstrak media sekali lihat (7 tipe View-Once) | Registered |
+| `fotolive` / `livephoto` / `livepic` | tools | Konversi video menjadi WhatsApp Live Photo HD | Registered |
+| `gempa` / `bmkg` / `infogempa` | tools | Info gempa terkini BMKG & notifikasi otomatis | Registered |
+| `createrelay` / `relaymsg` | tools | Generator pesan interaktif relay WhatsApp | Registered |
+| `register` / `reg` | user | Registrasi pengguna (`!register nama.umur`) | Private Chat |
+| `cmdaccess` / `setcmd` / `cmd` | owner | Atur kebijakan per-perintah (`enable`/`disable`, `free`/`prem`, `role`, `scope`, `allowchat`/`denychat`, `allowuser`/`denyuser`) | Owner Only |
+| `prem` / `premium` / `addprem` / `delprem` / `listprem` / `role` | owner | Kelola masa aktif Premium (durasi/permanen) & role pengguna (`user`/`mod`/`admin`) | Owner Only |
+| `plugin` / `plugins` / `getplugin` / `addplugin` / `delplugin` / `reloadplugin` | owner | Tambah, baca, hapus, dan hot-reload plugin secara langsung dengan validasi sintaks | Owner Only |
+| `chat` / `chatmanage` / `listchat` | owner | Manajemen chat & grup (`list`, `cari`, `info`, `allow`, `defaultbl`, `mute`, `bypass`, `nsfw`, `blacklist`, `sync`) | Owner Only |
+| `user` / `usermanage` / `listuser` / `unreg` | owner | Manajemen pengguna terpadu PN/LID/`@username` | Owner Only |
+| `blacklist` / `unblacklist` / `listblacklist` | owner | Manajemen blacklist user & grup beserta durasi | Owner Only |
+| `pushch` / `sendch` / `chpush` | owner | Publikasi pesan/media ke Saluran WhatsApp | Owner Only |
+| `spamedit` / `testedit` | owner | Stress-test kestabilan edit pesan beruntun | Owner Only |
+| `calldebug` / `cdebug` / `callinfo` / `lastcall` | owner | Diagnostik & logging panggilan WhatsApp | Owner Only |
+| `update` / `cekversi` / `version` / `autoupdate` | owner | Cek rilis GitHub & pembaruan recode-safe | Owner Only |
+| `crm` / `crm2` / `insp` / `adn` / `relay` / `lastchat` / `fn` / `proto` | owner | CRM & Protobuf stanza debugger | Owner Only |
 
 ## Acknowledgements
 

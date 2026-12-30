@@ -8,12 +8,12 @@ import {
   convertBufferToMp3,
   probeVideoMetadata
 } from '../../utils/myfunction.js'
+import { sendInteractiveSlideCarousel } from '../../utils/mediaDelivery.js'
 
 const IG_URL_REGEX = /https?:\/\/(?:www\.|m\.)?instagram\.com\/((?:p|reel|reels|tv)\/[A-Za-z0-9_-]+|stories\/[A-Za-z0-9._-]+\/\d+)[^\s]*/i
 const INSTAFIX_MIRRORS = [
   'https://www.eeinstagram.com',
-  'https://www.uuinstagram.com',
-  'https://www.kkinstagram.com'
+  'https://www.uuinstagram.com'
 ]
 const EMBED_HEADERS = {
   'User-Agent': 'TelegramBot (like TwitterBot)',
@@ -108,22 +108,32 @@ async function downloadResolvedMedia(mediaUrl) {
 }
 
 /**
- * Probes indexed carousel slide routes when InstaFix serves a grid collage image.
+ * Probes indexed carousel slide routes in parallel batches when InstaFix serves a grid collage image.
  */
-async function fetchCarouselSlides(origin, shortcode) {
+async function probeCarouselSlide(origin, shortcode, index) {
+  const [vid, img] = await Promise.all([
+    downloadResolvedMedia(`${origin}/videos/${shortcode}/${index}`),
+    downloadResolvedMedia(`${origin}/images/${shortcode}/${index}`)
+  ])
+  return vid || img || null
+}
+
+async function fetchCarouselSlides(origin, shortcode, startIndex = 1, maxSlides = 20) {
   const items = []
-  for (let i = 1; i <= 10; i++) {
-    const vid = await downloadResolvedMedia(`${origin}/videos/${shortcode}/${i}`)
-    if (vid) {
-      items.push(vid)
-      continue
+  const batchSize = 3
+  for (let start = startIndex; start <= maxSlides; start += batchSize) {
+    const indices = []
+    for (let i = start; i < start + batchSize && i <= maxSlides; i++) indices.push(i)
+    const batch = await Promise.all(indices.map((idx) => probeCarouselSlide(origin, shortcode, idx)))
+    let hitEnd = false
+    for (const slide of batch) {
+      if (!slide) {
+        hitEnd = true
+        break
+      }
+      items.push(slide)
     }
-    const img = await downloadResolvedMedia(`${origin}/images/${shortcode}/${i}`)
-    if (img) {
-      items.push(img)
-      continue
-    }
-    break
+    if (hitEnd) break
   }
   return items
 }
@@ -171,15 +181,15 @@ async function fetchInstagramMedia(igPath) {
 
     const media = []
 
-    if (ogVideo) {
+    if (shortcode && ogImage.includes('/grid/')) {
+      const slides = await fetchCarouselSlides(origin, shortcode, 1, 20)
+      if (slides.length > 0) media.push(...slides)
+    }
+
+    if (media.length === 0 && ogVideo) {
       const videoUrl = resolveMirrorUrl(origin, ogVideo)
       const item = await downloadResolvedMedia(videoUrl)
       if (item) media.push(item)
-    }
-
-    if (media.length === 0 && shortcode && ogImage.includes('/grid/')) {
-      const slides = await fetchCarouselSlides(origin, shortcode)
-      if (slides.length > 0) media.push(...slides)
     }
 
     if (media.length === 0 && ogImage) {
@@ -188,8 +198,48 @@ async function fetchInstagramMedia(igPath) {
       if (item) media.push(item)
     }
 
+    // Even when mirrors return slide #1 directly (not /grid/), probe slide #2..#20 so multi-slide carousels never stop at slide 1.
+    if (media.length === 1 && shortcode) {
+      const slide2 = await probeCarouselSlide(origin, shortcode, 2)
+      if (slide2) {
+        media.push(slide2)
+        const moreSlides = await fetchCarouselSlides(origin, shortcode, 3, 20)
+        if (moreSlides.length > 0) media.push(...moreSlides)
+      }
+    }
+
     if (media.length > 0) {
       return { author, caption, media }
+    }
+  }
+
+  // Fallback: direct public Instagram HTML OpenGraph scrape when mirrors fail.
+  const directRes = await safeFetch(`https://www.instagram.com/${igPath}/`, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'none'
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(14000)
+  })
+  if (directRes?.ok) {
+    const html = await directRes.text()
+    const ogVideo = extractMeta(html, 'og:video:secure_url') || extractMeta(html, 'og:video')
+    const ogImage = extractMeta(html, 'og:image')
+    const title = extractMeta(html, 'og:title') || ''
+    const authorMatch = title.match(/^([^:(\n]+?)\s+on\s+Instagram/i)
+    const author = authorMatch ? authorMatch[1].trim() : 'instagram'
+    const caption = extractMeta(html, 'og:description').trim()
+
+    if (ogVideo) {
+      const item = await downloadResolvedMedia(ogVideo)
+      if (item) return { author, caption, media: [item] }
+    }
+    if (ogImage && !/static\.cdninstagram\.com/i.test(ogImage)) {
+      const item = await downloadResolvedMedia(ogImage)
+      if (item) return { author, caption, media: [item] }
     }
   }
 
@@ -280,56 +330,53 @@ const handler = async (m, { conn, args, text, command, usedPrefix }) => {
   const captionText = `*Instagram*\n\n${infoLines.join('\n')}${cleanCaption ? `\n\n${cleanCaption}` : ''}`
   const audioStem = sanitizeFileName(author, 'instagram_audio')
 
-  // 4. Deliver: send HD media items and extract MP3 audio for videos with audio streams.
-  let lastSend = null
-  let audioSentCount = 0
+  // 4. Deliver: send ALL visual slides via cross-platform Interactive Slide Carousel (Regular WA, Business, iOS), then MP3 audio.
+  const preparedItems = []
+  const mp3Promises = []
 
   for (let i = 0; i < media.length; i++) {
     const item = media[i]
-    const isFirst = i === 0
-
+    const slideMeta = {
+      title: `Instagram @${author} (${i + 1}/${media.length})`,
+      caption: `${item.type === 'video' ? 'Video HD' : 'Foto HD'} - Slide ${i + 1} dari ${media.length}`,
+      url: rawUrl,
+      buttonText: 'Buka Postingan'
+    }
     if (item.type === 'video') {
       const { hasAudio, ...videoMeta } = await probeVideoMetadata(item.buffer)
-      const mp3Promise = wantAudio && hasAudio ? convertBufferToMp3(item.buffer) : Promise.resolve(null)
-
-      if (wantVisual) {
-        lastSend = await conn.sendMessage(
-          m.chat,
-          {
-            video: item.buffer,
-            hd: true,
-            mimetype: 'video/mp4',
-            ...videoMeta,
-            ...(isFirst ? { caption: captionText } : {})
-          },
-          { quoted: m }
-        )
+      preparedItems.push({ ...item, ...slideMeta, videoMeta })
+      if (wantAudio && hasAudio) {
+        mp3Promises.push(convertBufferToMp3(item.buffer))
       }
+    } else {
+      preparedItems.push({ ...item, ...slideMeta })
+    }
+  }
 
-      const mp3 = await mp3Promise
-      if (mp3?.buffer) {
-        audioSentCount++
-        const suffix = videoCount > 1 ? `_${audioSentCount}` : ''
-        lastSend = await conn.sendMessage(
-          m.chat,
-          {
-            audio: mp3.buffer,
-            mimetype: 'audio/mpeg',
-            fileName: `${audioStem}${suffix}.mp3`,
-            ptt: false
-          },
-          { quoted: m }
-        )
-      }
-    } else if (wantVisual) {
+  let lastSend = null
+  if (wantVisual && preparedItems.length > 0) {
+    lastSend = await sendInteractiveSlideCarousel(conn, m, preparedItems, {
+      text: captionText,
+      fallbackUrl: rawUrl
+    })
+  }
+
+  let audioSentCount = 0
+  if (wantAudio && mp3Promises.length > 0) {
+    const mp3List = await Promise.all(mp3Promises)
+    for (const mp3 of mp3List) {
+      if (!mp3?.buffer) continue
+      audioSentCount++
+      const suffix = mp3List.length > 1 ? `_${audioSentCount}` : ''
       lastSend = await conn.sendMessage(
         m.chat,
         {
-          image: item.buffer,
-          hd: true,
-          ...(isFirst ? { caption: captionText } : {})
+          audio: mp3.buffer,
+          mimetype: 'audio/mpeg',
+          fileName: `${audioStem}${suffix}.mp3`,
+          ptt: false
         },
-        { quoted: m }
+        { quoted: lastSend || m }
       )
     }
   }

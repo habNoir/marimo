@@ -3,13 +3,12 @@
  * Shared config cache, media downloaders, FFmpeg converters, View-Once extractor, and message serializer.
  */
 
-import * as baileys from '@rexxhayanasi/elaina-baileys'
+import * as baileys from '@rexxhayanasidev/elaina-baileys'
 const {
   proto,
   normalizeMessageContent,
   getContentType,
-  jidNormalizedUser,
-  downloadContentFromMessage
+  jidNormalizedUser
 } = baileys
 import fs from 'node:fs'
 import os from 'node:os'
@@ -21,6 +20,7 @@ import ffmpegPath from 'ffmpeg-static'
 import store from './store.js'
 import crmstore from './crmstore.js'
 import { describeActiveSessionProfile } from './companionPlatform.js'
+import { downloadAndDecryptWhatsAppMedia, toSafeMediaBuffer } from './rvoMedia.js'
 
 const execFilePromise = promisify(execFile)
 const FFMPEG_BIN = process.env.FFMPEG_PATH || ffmpegPath || 'ffmpeg'
@@ -86,14 +86,14 @@ let cachedBaileysPkg = null
 function getBaileysPkgInfo() {
   if (cachedBaileysPkg) return cachedBaileysPkg
   try {
-    const pkgPath = './node_modules/@rexxhayanasi/elaina-baileys/package.json'
+    const pkgPath = './node_modules/@rexxhayanasidev/elaina-baileys/package.json'
     if (fs.existsSync(pkgPath)) {
       const data = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
       cachedBaileysPkg = { name: data.name || 'elaina-baileys', version: data.version }
       return cachedBaileysPkg
     }
   } catch {}
-  cachedBaileysPkg = { name: '@rexxhayanasi/elaina-baileys', version: 'Latest' }
+  cachedBaileysPkg = { name: '@rexxhayanasidev/elaina-baileys', version: 'Latest' }
   return cachedBaileysPkg
 }
 
@@ -130,19 +130,16 @@ export async function downloadMedia(msgNode, mediaType = 'image') {
     throw new Error('No valid directPath or media URL found in target media node')
   }
 
-  const stream = await downloadContentFromMessage(target, cleanType)
-  const chunks = []
-  for await (const chunk of stream) {
-    chunks.push(chunk)
-  }
-  return Buffer.concat(chunks)
+  const normalized = normalizeMediaBinaryFields({ ...target })
+  return await downloadAndDecryptWhatsAppMedia(normalized, cleanType)
 }
 
 const VIEWONCE_TTL = 60 * 60 * 1000
 const VIEWONCE_DB_TTL = 24 * 60 * 60 * 1000
 const MAX_UNAVAILABLE_TRACKED = 5000
 const MAX_HASH_SNAPSHOTS = 1000
-const PDO_RESEND_WAIT_MS = 2500
+const PDO_RESEND_WAIT_MS = 3600
+const PDO_POLL_INTERVAL_MS = 600
 
 const EXTRA_VIEWONCE_MEDIA = {
   ptvMessage: { mediaType: 'ptv', downloadType: 'video' },
@@ -294,7 +291,7 @@ class LocalViewOnceExtractor {
 
   constructor(options = {}) {
     this.#ttl = options.ttl ?? VIEWONCE_TTL
-    this.#download = options.download || downloadContentFromMessage
+    this.#download = options.download || ((node, downloadType) => downloadAndDecryptWhatsAppMedia(node, downloadType))
   }
 
   #cacheKey(input) {
@@ -356,10 +353,19 @@ class LocalViewOnceExtractor {
       )
     }
 
-    const stream = await this.#download(node, downloadType)
-    const chunks = []
-    for await (const chunk of stream) chunks.push(Buffer.from(chunk))
-    const buffer = Buffer.concat(chunks)
+    const downloaded = await this.#download(node, downloadType)
+    let buffer
+    if (Buffer.isBuffer(downloaded)) {
+      buffer = downloaded
+    } else if (downloaded instanceof Uint8Array) {
+      buffer = Buffer.from(downloaded)
+    } else if (downloaded && typeof downloaded[Symbol.asyncIterator] === 'function') {
+      const chunks = []
+      for await (const chunk of downloaded) chunks.push(Buffer.from(chunk))
+      buffer = Buffer.concat(chunks)
+    } else {
+      buffer = toSafeMediaBuffer(downloaded)
+    }
     if (!buffer || buffer.length === 0) {
       throw new ViewOnceError('Hasil unduhan media sekali lihat kosong (0 byte).', 'EMPTY_BUFFER')
     }
@@ -430,7 +436,8 @@ class LocalViewOnceExtractor {
   }
 }
 
-const ViewOnceExtractorClass = baileys.ExtracViewOnceMessageTYPE || LocalViewOnceExtractor
+// Always use Marimo's standalone LocalViewOnceExtractor (independent of Baileys internals).
+const ViewOnceExtractorClass = LocalViewOnceExtractor
 const socketViewOnceExtractors = new WeakMap()
 const activeExtractors = new Set()
 
@@ -614,12 +621,33 @@ async function requestViewOnceViaPdo(sock, target, extractor) {
 
   return await new Promise((resolve) => {
     let settled = false
+    let pollTimer = null
+    let resendTimer = null
     const finish = (val) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      if (resendTimer) clearTimeout(resendTimer)
+      if (pollTimer) clearInterval(pollTimer)
       sock.ev.off('messages.upsert', onUpsert)
       resolve(val)
+    }
+
+    const tryRecoverRaw = async (rawMsg, keyOverride = {}) => {
+      const candidate = rawMsg?.message
+        ? rawMsg
+        : {
+            key: { ...(target.key || {}), id: stanzaId, remoteJid: chatJid, ...keyOverride },
+            isViewOnce: true,
+            message: rawMsg
+          }
+      const extracted = await extractFromSingleSource(extractor, candidate)
+      if (extracted) {
+        store.saveViewOnce(stanzaId, extracted)
+        rememberHashSnapshot(candidate, extracted)
+        finish(extracted)
+        return true
+      }
+      return false
     }
 
     const onUpsert = async ({ messages }) => {
@@ -627,20 +655,25 @@ async function requestViewOnceViaPdo(sock, target, extractor) {
       for (const msg of messages) {
         if (msg?.key?.id !== stanzaId || !msg?.message || Object.keys(msg.message).length === 0) continue
         try {
-          const extracted = await extractFromSingleSource(extractor, msg)
-          if (extracted) {
-            store.saveViewOnce(stanzaId, extracted)
-            rememberHashSnapshot(msg, extracted)
-            finish(extracted)
-            return
-          }
+          if (await tryRecoverRaw(msg)) return
         } catch {}
       }
     }
 
-    const timer = setTimeout(() => finish(null), PDO_RESEND_WAIT_MS)
-    timer.unref?.()
+    resendTimer = setTimeout(() => finish(null), PDO_RESEND_WAIT_MS)
+    resendTimer.unref?.()
     sock.ev.on('messages.upsert', onUpsert)
+
+    pollTimer = setInterval(async () => {
+      if (settled) return
+      try {
+        const storedRaw = await loadStoredRawMessage(chatJid, stanzaId)
+        if (!storedRaw || settled) return
+        const hydrated = proto?.Message?.fromObject ? proto.Message.fromObject(storedRaw) : storedRaw
+        await tryRecoverRaw(hydrated)
+      } catch {}
+    }, PDO_POLL_INTERVAL_MS)
+    pollTimer.unref?.()
 
     const participant = target.key?.participant || target.sender || undefined
     const cleanKey = {
@@ -742,17 +775,40 @@ export async function extractViewOnceMessage(sock, target) {
   }
 }
 
+function extractViewOnceThumbnail(target, storedRaw = null) {
+  const candidates = [target, storedRaw].filter(Boolean)
+  for (const item of candidates) {
+    const content = getMessageContent(item)
+    if (!content || typeof content !== 'object') continue
+    for (const k of ['imageMessage', 'videoMessage', 'ptvMessage', 'documentMessage', 'stickerMessage']) {
+      const thumb = toSafeBuffer(content[k]?.jpegThumbnail)
+      if (thumb && thumb.length > 0) return thumb
+    }
+  }
+  return null
+}
+
 /**
  * Extracts View-Once media and maps expected WhatsApp availability errors to user-facing messages.
  */
 export async function extractViewOnceSafe(sock, target) {
   const profile = describeActiveSessionProfile(sock)
+  const stanzaId = target?.key?.id
+  const chatJid = target?.key?.remoteJid || target?.chat || ''
   try {
     const result = await extractViewOnceMessage(sock, target)
     return { ok: true, result, profile }
   } catch (err) {
+    let storedRaw = null
+    if (stanzaId) {
+      try {
+        storedRaw = await loadStoredRawMessage(chatJid, stanzaId)
+      } catch {}
+    }
+    const thumbnail = extractViewOnceThumbnail(target, storedRaw)
+
     if (err instanceof ViewOnceError) {
-      return { ok: false, code: err.code, message: err.message, profile }
+      return { ok: false, code: err.code, message: err.message, profile, thumbnail }
     }
     const msg = String(err?.message || err || '')
     if (/403|404|410|gone|expired|no valid directpath|media.*kosong/i.test(msg)) {
@@ -760,7 +816,8 @@ export async function extractViewOnceSafe(sock, target) {
         ok: false,
         code: 'MISSING_POINTERS',
         message: 'Media sekali lihat sudah kedaluwarsa di server CDN WhatsApp atau tautannya tidak tersedia.',
-        profile
+        profile,
+        thumbnail
       }
     }
     throw err
@@ -1330,6 +1387,15 @@ export function smsg(sock, m) {
   m.msg = getMessageContent(m) || {}
   m.type = getContentType(m.msg) || Object.keys(m.msg || {})[0] || (m.isViewOnce ? 'viewOnceMessage' : 'unknown')
 
+  let interactiveReplyText = ''
+  const nativeFlowParams = m.msg?.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson
+  if (typeof nativeFlowParams === 'string' && nativeFlowParams.trim()) {
+    try {
+      const parsedFlow = JSON.parse(nativeFlowParams)
+      interactiveReplyText = String(parsedFlow?.id || parsedFlow?.selectedId || '').trim()
+    } catch {}
+  }
+
   m.body =
     m.msg?.conversation ||
     m.msg?.extendedTextMessage?.text ||
@@ -1339,6 +1405,8 @@ export function smsg(sock, m) {
     m.msg?.buttonsResponseMessage?.selectedButtonId ||
     m.msg?.listResponseMessage?.singleSelectReply?.selectedRowId ||
     m.msg?.templateButtonReplyMessage?.selectedId ||
+    interactiveReplyText ||
+    m.msg?.interactiveResponseMessage?.body?.text ||
     ''
 
   const context = m.msg?.extendedTextMessage?.contextInfo || m.msg?.[m.type]?.contextInfo

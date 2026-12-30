@@ -34,9 +34,22 @@ const handler = async (m, { conn, usedPrefix, command }) => {
   // 3. Work: recover payload through RAM, SQLite, CRMDB, and PDO resend layers.
   const outcome = await extractViewOnceSafe(conn, target)
   if (!outcome.ok) {
+    if (Buffer.isBuffer(outcome.thumbnail) && outcome.thumbnail.length > 0) {
+      return await conn.sendMessage(
+        m.chat,
+        {
+          image: outcome.thumbnail,
+          caption:
+            `*Pratinjau Sekali Lihat (Thumbnail)*\n\n` +
+            `Media penuh tidak tersedia di bot, menampilkan pratinjau yang tersisa.`
+        },
+        { quoted: m }
+      )
+    }
+
     const activeProfile = outcome.profile
     const profileHint = activeProfile && !activeProfile.supportsViewOnce
-      ? `\n\n*Profil Sesi Saat Ini:* \`${activeProfile.id}\` (${activeProfile.label})\nUntuk menerima payload View-Once di WhatsApp, re-pair ulang sesi menggunakan profil \`android\` (WA Biasa) atau \`smb_android\` (WA Business).`
+      ? `\n\n*Catatan Profil:* Spoof Android login sedang nonaktif (\`RVO_PATCH=0\`). Hapus env tersebut lalu restart bot untuk dukungan penuh View-Once.`
       : ''
 
     if (outcome.code === 'WITHHELD_BY_WHATSAPP') {

@@ -14,7 +14,7 @@ import {
   getCompanionPlatformId,
   jidEncode,
   S_WHATSAPP_NET
-} from '@rexxhayanasi/elaina-baileys'
+} from '@rexxhayanasidev/elaina-baileys'
 
 const DEFAULT_PAIRING_TIMEOUT_MS = 120_000
 const PAIRING_RESPONSE_GRACE_MS = 10_000
@@ -31,7 +31,7 @@ function createStatusError(message, statusCode = 500, data = undefined) {
  * Returns true if credentials hold temporary mid-pairing fields that must not be persisted.
  */
 export function isIncompletePairingCreds(creds) {
-  return Boolean(creds?.me?.id && creds.registered === false && !creds.account)
+  return Boolean(creds?.me?.id && !creds.account)
 }
 
 /**
@@ -45,7 +45,7 @@ export function canPersistAuthCreds(creds) {
  * Returns true when credentials represent a completed WhatsApp session.
  */
 export function isAuthCredsComplete(creds) {
-  return Boolean(creds?.registered === true || (creds?.me?.id && creds?.account))
+  return Boolean(creds?.me?.id && creds?.account && creds.registered === true)
 }
 
 /**
@@ -75,17 +75,20 @@ export function bindPairingCodeGuard(sock, options = {}) {
   const browser = Array.isArray(options.browser) && options.browser.length >= 2
     ? options.browser
     : ['Mac OS', 'Chrome', '14.4.1']
+  const companionPlatform = String(options.companionPlatform || '').trim().toLowerCase()
+  const isSmbAndroid = companionPlatform === 'smb_android'
   const rawPlatformId = String(getCompanionPlatformId(browser) || '1')
-  const needsAndroidPlatformFix = rawPlatformId === '9' || rawPlatformId === '0'
+  const needsPlatformFix = ['0', '7', '8', '9'].includes(rawPlatformId)
 
-  if (!needsStanzaFix && !needsAndroidPlatformFix) {
+  if (!needsStanzaFix && !needsPlatformFix && !isSmbAndroid) {
     return { patched: false, cleanup: () => {} }
   }
 
-  const effectivePlatformId = needsAndroidPlatformFix ? '1' : rawPlatformId
-  const effectivePlatformDisplay = needsAndroidPlatformFix
+  const effectivePlatformId = (needsPlatformFix || isSmbAndroid) ? '1' : rawPlatformId
+  const effectivePlatformDisplay = (needsPlatformFix || isSmbAndroid)
     ? `Chrome (${browser[0] || 'Android'})`
     : `${browser[1]} (${browser[0]})`
+  const pairingNonceContent = new Uint8Array(1)
   const pairingCodeTimeoutMs = Number(options.pairingCodeTimeoutMs) || DEFAULT_PAIRING_TIMEOUT_MS
   const log = options.logger || null
   const originalCancel = typeof sock.cancelPairingCode === 'function'
@@ -109,6 +112,10 @@ export function bindPairingCodeGuard(sock, options = {}) {
 
   const onPairSuccess = () => {
     clearPendingPairing()
+    const creds = sock.authState?.creds
+    if (creds && creds.pairingCode) {
+      creds.pairingCode = undefined
+    }
   }
 
   const onSocketClose = () => {
@@ -215,6 +222,11 @@ export function bindPairingCodeGuard(sock, options = {}) {
             },
             content: [
               {
+                tag: 'link_code_pairing_nonce',
+                attrs: {},
+                content: pairingNonceContent
+              },
+              {
                 tag: 'link_code_pairing_wrapped_companion_ephemeral_pub',
                 attrs: {},
                 content: wrappedEphemeral
@@ -233,11 +245,6 @@ export function bindPairingCodeGuard(sock, options = {}) {
                 tag: 'companion_platform_display',
                 attrs: {},
                 content: effectivePlatformDisplay
-              },
-              {
-                tag: 'link_code_pairing_nonce',
-                attrs: {},
-                content: new Uint8Array(1)
               }
             ]
           }

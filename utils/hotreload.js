@@ -21,6 +21,26 @@ const IGNORED_PATH_SEGMENTS = new Set([
 ])
 
 const TEMP_FILE_PATTERN = /(?:\.tmp|\.swp|\.swo|\.bak|~|\.part|\.crdownload)$/i
+const suppressedHotReloadPaths = new Map()
+
+/**
+ * Temporarily suppresses fs.watch hot-reload for a plugin path written programmatically.
+ */
+export function suppressPluginHotReload(absPath, ttlMs = 2000) {
+  if (!absPath) return
+  suppressedHotReloadPaths.set(path.resolve(absPath), Date.now() + Math.max(200, ttlMs))
+}
+
+function isHotReloadSuppressed(absPath) {
+  const resolved = path.resolve(absPath)
+  const until = suppressedHotReloadPaths.get(resolved)
+  if (!until) return false
+  if (Date.now() > until) {
+    suppressedHotReloadPaths.delete(resolved)
+    return false
+  }
+  return true
+}
 
 function isIgnoredPath(relPath) {
   if (!relPath) return true
@@ -227,6 +247,7 @@ export function startHotReloader({
   const onFsEvent = (_eventType, rawFullPath) => {
     if (suspended) return
     const absPath = path.resolve(rawFullPath)
+    if (isHotReloadSuppressed(absPath)) return
     const relPath = path.relative(rootDir, absPath)
     if (isIgnoredPath(relPath)) return
 

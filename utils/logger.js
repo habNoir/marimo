@@ -5,15 +5,15 @@
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { getContentType } from '@rexxhayanasi/elaina-baileys'
+import { getContentType } from '@rexxhayanasidev/elaina-baileys'
 import { detectViewOnce, getMessageContent } from './myfunction.js'
 
 function getAppVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'))
-    return String(pkg.version || '2.0.6').trim()
+    return String(pkg.version || '3.0.0').trim()
   } catch {
-    return '2.0.6'
+    return '3.0.0'
   }
 }
 
@@ -88,13 +88,15 @@ export const logger = {
     console.log(`${c.gray}└─────────────────────────────────────────────────────────────┘${c.reset}\n`)
   },
 
-  message: (m, sock, groupMetadata = null) => {
+  message: (m, sock, groupMetadata = null, meta = {}) => {
     const key = m.key || {}
     const remoteJid = key.remoteJid || ''
     if (remoteJid === 'status@broadcast') return
 
     const isViewOnce = detectViewOnce(m)
     const voBadge = isViewOnce ? `${c.bold}${c.magenta}[VIEW ONCE / 1X]${c.reset} ` : ''
+    const blacklistInfo = meta?.blacklist?.isBlacklisted ? meta.blacklist : null
+    const blacklistBadge = blacklistInfo ? `${c.bold}${c.red}[BLACKLISTED]${c.reset} ` : ''
 
     let chatType = 'Private Chat'
     if (remoteJid.endsWith('@g.us')) chatType = 'Group Chat'
@@ -180,7 +182,8 @@ export const logger = {
     if (!textPayload && extraDetails.length === 0) return
 
     const time = new Date().toLocaleTimeString()
-    console.log(`${c.gray}┌─${c.reset} ${c.cyan}[*]  EVENT${c.reset} ${c.dim}➜${c.reset} ${direction} ${c.dim}↔${c.reset} ${c.white}${chatType}${c.reset} ${c.gray}[${time}]${c.reset}`)
+    const borderColor = blacklistInfo ? c.red : c.gray
+    console.log(`${borderColor}┌─${c.reset} ${c.cyan}[*]  EVENT${c.reset} ${c.dim}➜${c.reset} ${blacklistBadge}${direction} ${c.dim}↔${c.reset} ${c.white}${chatType}${c.reset} ${c.gray}[${time}]${c.reset}`)
     console.log(`${c.gray}│${c.reset}  User    ${c.dim}➜${c.reset} ${c.bold}${pushName}${c.reset}`)
     console.log(`${c.gray}│${c.reset}  Phone   ${c.dim}➜${c.reset} ${c.green}${phoneNumber}${c.reset}`)
     console.log(`${c.gray}│${c.reset}  LID     ${c.dim}➜${c.reset} ${c.dim}${lidAddress}${c.reset}`)
@@ -192,12 +195,20 @@ export const logger = {
       console.log(`${c.gray}│${c.reset}  Channel ${c.dim}➜${c.reset} ${c.yellow}${remoteJid}${c.reset}`)
     }
 
+    if (blacklistInfo) {
+      const reasonSuffix = blacklistInfo.reason ? ` (${blacklistInfo.reason})` : ''
+      console.log(`${c.gray}│${c.reset}  Status  ${c.dim}➜${c.reset} ${c.bold}${c.red}[BLACKLISTED] ${blacklistInfo.label}${reasonSuffix}${c.reset}`)
+    }
+    if (meta?.blockedCommand) {
+      console.log(`${c.gray}│${c.reset}  Blocked ${c.dim}➜${c.reset} ${c.red}Perintah ${meta.blockedCommand} ditolak${c.reset}`)
+    }
+
     console.log(`${c.gray}│${c.reset}  Type    ${c.dim}➜${c.reset} ${c.magenta}${displayType}${c.reset}`)
     console.log(`${c.gray}│${c.reset}  Payload ${c.dim}➜${c.reset} ${textPayload}`)
     for (const detail of extraDetails) {
       console.log(`${c.gray}│${c.reset}  ${detail}`)
     }
-    console.log(`${c.gray}└─────────────────────────────────────────────────────────────┘${c.reset}\n`)
+    console.log(`${borderColor}└─────────────────────────────────────────────────────────────┘${c.reset}\n`)
   },
 
   command: (m, { command, usedPrefix, args = [], groupMetadata = null }) => {
